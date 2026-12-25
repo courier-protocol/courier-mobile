@@ -1,0 +1,378 @@
+import CourierMobileCore
+import Foundation
+import os
+
+/// Turns the app into a Courier gateway. Create one object at the start of the app and call
+/// `resume()`.
+///
+/// The gateway is off until the app sets `Limits.enabled`. The object can be used from any thread.
+public final class CourierGateway: @unchecked Sendable {
+    /// The limits of the user. The gateway is off by default.
+    public typealias Limits = CourierMobileCore.Limits
+    public typealias LocationUse = CourierMobileCore.LocationUse
+    public typealias Status = CourierMobileCore.Status
+    public typealias RunState = CourierMobileCore.RunState
+    public typealias PauseReason = CourierMobileCore.PauseReason
+    public typealias Totals = CourierMobileCore.Totals
+    public typealias Position = CourierMobileCore.Position
+
+    /// The choices of the app developer.
+    public struct Configuration: Sendable {
+        /// Certificates in DER form that the gateway accepts as anchors, in addition to the trust
+        /// store of the system.
+        public var trustAnchors: [Data] = []
+        /// Addresses of servers that the gateway does not look up. For a private deployment or a
+        /// test. The address filter applies to them.
+        public var addresses: [String: FixedAddress] = [:]
+        /// Permits addresses that are not reachable from the Internet. For a private deployment.
+        public var allowPrivateAddresses = false
+
+        public init() {}
+    }
+
+    public struct FixedAddress: Sendable {
+        /// IPv4 or IPv6 addresses. The gateway tries them in this order.
+        public var ips: [String]
+        public var port: UInt16
+
+        public init(ips: [String], port: UInt16 = 443) {
+            self.ips = ips
+            self.port = port
+        }
+    }
+
+    // All variables below are used on `queue` only. This is the reason for `@unchecked Sendable`.
+    private let queue = DispatchQueue(label: "io.github.courier.mobile", qos: .utility)
+    private let isOnQueue = DispatchSpecificKey<Bool>()
+    private let options: Options
+    private let file: StateFile
+    private let central: any Central
+    private let transport: any Transport
+    private let phone: any Phone
+    private let timer: any DispatchSourceTimer
+
+    private var core: GatewayCore
+    /// The core has the content of the file. Before that, the gateway does not write the file.
+    private var isLoaded = false
+    private var isStarted = false
+    private var radio: Radio?
+    private var events: [Event] = []
+    private var isWorking = false
+    private var isIdle = true
+
+    private var bluetooth = BluetoothState.off
+    /// `nil` until the sensors reported.
+    private var readings: Readings?
+    /// End of the run time in the background on the clock of the core.
+    private var runTimeEnd: UInt64?
+
+    private var watchers: [UUID: AsyncStream<Status>.Continuation] = [:]
+    private var deliveries: [UUID: CheckedContinuation<Bool, Never>] = [:]
+
+    /// Creates the gateway and reads its file. It starts nothing.
+    public convenience init(configuration: Configuration = Configuration()) {
+        self.init(
+            configuration: configuration, file: .standard, central: SystemCentral(),
+            transport: TLSTransport(configuration), phone: SystemPhone())
+    }
+
+    init(
+        configuration: Configuration, file: StateFile, central: any Central,
+        transport: any Transport, phone: any Phone
+    ) {
+        options = Options(
+            platform: .ios, discovery: .profileL,
+            allowPrivateAddresses: configuration.allowPrivateAddresses)
+        self.file = file
+        self.central = central
+        self.transport = transport
+        self.phone = phone
+        core = GatewayCore(options: options, saved: nil, now: .now)
+        timer = DispatchSource.makeTimerSource(queue: queue)
+        queue.setSpecific(key: isOnQueue, value: true)
+        timer.setEventHandler { [weak self] in self?.received(.tick) }
+        timer.schedule(deadline: .distantFuture)
+        timer.activate()
+        queue.async { self.load() }
+    }
+
+    deinit {
+        timer.cancel()
+        for watcher in watchers.values { watcher.finish() }
+        // The central uses the queue until it stops.
+        nonisolated(unsafe) let central = central
+        let phone = phone
+        queue.async {
+            central.stop()
+            phone.stop()
+        }
+    }
+
+    // MARK: Interface
+
+    /// Continues with the stored limits. Call it at every start of the app: the system can start
+    /// the app for a Bluetooth event.
+    public func resume() {
+        queue.async { [self] in
+            load()
+            guard isLoaded else {
+                queue.asyncAfter(deadline: .now() + 5) { [weak self] in self?.resume() }
+                return
+            }
+            startIfEnabled()
+        }
+    }
+
+    /// The limits that apply.
+    public var limits: Limits { onQueue { core.limits() } }
+
+    /// Changes the limits of the user and stores them. The first change to `enabled` shows the
+    /// Bluetooth permission dialog of the system.
+    public func setLimits(_ change: (inout Limits) -> Void) {
+        onQueue {
+            load()
+            // A user is present, so the phone is unlocked. A file that is still not readable is
+            // damaged.
+            isLoaded = true
+            var limits = core.limits()
+            change(&limits)
+            perform(core.setLimits(now: .now, limits: limits))
+            startIfEnabled()
+        }
+    }
+
+    /// Status and counters.
+    public var status: Status { onQueue { core.status(now: .now) } }
+
+    /// The present status, and each change of it. Every call gives a new stream. A slow reader gets
+    /// the newest status only.
+    public var statusUpdates: AsyncStream<Status> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { stream in
+            let id = UUID()
+            stream.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.watchers[id] = nil }
+            }
+            queue.async {
+                self.watchers[id] = stream
+                stream.yield(self.core.status(now: .now))
+            }
+        }
+    }
+
+    /// Gives a position of the app to the gateway, or `nil` if no position is available. The
+    /// gateway drops it unless the user permits it with `Limits.location`.
+    public func setPosition(_ position: Position?) {
+        queue.async { self.received(.position(position: position)) }
+    }
+
+    /// Sends the stored messages now, for at most `time` and one hour. Use it in a background task of the app
+    /// and cancel the Swift task when the system ends it. Returns true if no message is left.
+    public func deliverStored(within time: Duration) async -> Bool {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async { self.deliver(id, continuation, within: time) }
+            }
+        } onCancel: {
+            queue.async { self.endDelivery(id) }
+        }
+    }
+
+    /// Deletes all stored messages, server names and counters. The limits stay.
+    public func erase() {
+        onQueue { perform(core.erase(now: .now)) }
+    }
+
+    /// Runs `body` on the queue. `setLimits` calls code of the app, which can use the gateway.
+    private func onQueue<T>(_ body: () -> T) -> T {
+        DispatchQueue.getSpecific(key: isOnQueue) == true ? body() : queue.sync(execute: body)
+    }
+
+    // MARK: Start
+
+    /// The file is not readable before the first unlock after a restart of the phone. The gateway
+    /// then stays off, keeps the file and tries again later.
+    private func load() {
+        guard !isLoaded else { return }
+        do {
+            let saved = try file.read()
+            core = GatewayCore(options: options, saved: saved, now: .now)
+            isLoaded = true
+        } catch {
+            log.error("The state file is not readable")
+        }
+    }
+
+    private func startIfEnabled() {
+        guard !isStarted, core.limits().enabled else { return }
+        isStarted = true
+        let radio = Radio(
+            central: central,
+            report: { [weak self] in self?.received($0) },
+            reportState: { [weak self] in
+                self?.bluetooth = $0
+                self?.phoneChanged()
+            })
+        self.radio = radio
+        phone.start(queue: queue) { [weak self] readings in
+            guard let self else { return }
+            self.readings = readings
+            if readings.app == .foreground { self.endRunTime() }
+            self.phoneChanged()
+        }
+        central.start(radio: radio, queue: queue)
+    }
+
+    // MARK: Events in, actions out
+
+    private func received(_ event: Event) {
+        askForRunTime()
+        events.append(event)
+        work()
+    }
+
+    private func phoneChanged() {
+        askForRunTime()
+        appendPhone()
+        work()
+    }
+
+    private func appendPhone() {
+        guard let readings else { return }
+        let now = Timestamp.now.monoMs
+        let left = runTimeEnd.map { UInt32(clamping: $0 > now ? $0 - now : 0) }
+        events.append(
+            .phone(
+                state: PhoneState(
+                    bluetooth: bluetooth, network: readings.network,
+                    batteryPercent: readings.batteryPercent, charging: readings.charging,
+                    powerSaver: readings.powerSaver, app: readings.app, runTimeLeftMs: left)))
+    }
+
+    /// The core handles one event completely before the next one. An action can cause an event at
+    /// once, so the events wait in a list.
+    private func work() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard !isWorking else { return }
+        isWorking = true
+        while !events.isEmpty {
+            execute(core.handle(now: .now, event: events.removeFirst()))
+        }
+        isWorking = false
+        // Before the first report of the sensors the core does not know the network.
+        if isIdle, readings != nil {
+            deliveries.keys.forEach(endDelivery)
+            endRunTime()
+        }
+    }
+
+    /// Executes a step that no event caused.
+    private func perform(_ step: Step) {
+        isWorking = true
+        execute(step)
+        isWorking = false
+        work()
+    }
+
+    private func execute(_ step: Step) {
+        for action in step.actions {
+            switch action {
+            case .scan(let plan):
+                radio?.scan(plan)
+            case .connect(let peer, let service, let characteristic):
+                radio?.connect(peer, service: service, characteristic: characteristic)
+            case .write(let peer, let frame):
+                radio?.write(frame, to: peer)
+            case .disconnect(let peer):
+                radio?.disconnect(peer)
+            case .http(let id, let request):
+                exchange(id, request)
+            case .save(let state):
+                save(state)
+            }
+        }
+        isIdle = step.idle
+        let now = Timestamp.now.monoMs
+        if let wake = step.wakeAtMonoMs {
+            let wait = Int(clamping: wake > now ? wake - now : 0)
+            timer.schedule(deadline: .now() + .milliseconds(wait), leeway: .milliseconds(20))
+        } else {
+            timer.schedule(deadline: .distantFuture)
+        }
+        if step.statusChanged, !watchers.isEmpty {
+            let status = core.status(now: .now)
+            for watcher in watchers.values { watcher.yield(status) }
+        }
+    }
+
+    private func exchange(_ id: UInt64, _ request: HttpRequest) {
+        let metered = core.limits().metered
+        Task(priority: .utility) { [transport, weak self] in
+            let result = await transport.exchange(request, metered: metered)
+            guard let self else { return }
+            self.queue.async {
+                // Without a network a failed connection says nothing about the server.
+                let offline = result == .noConnection && self.readings?.network == .offline
+                self.received(.http(id: id, result: offline ? .offline : result))
+            }
+        }
+    }
+
+    private func save(_ state: Data) {
+        guard isLoaded else { return }
+        do { try file.write(state) } catch { log.error("The state file is not writable") }
+    }
+
+    // MARK: Run time in the background
+
+    /// Each event in the background can be the first one after a suspension. The core then needs
+    /// the new run time before the event.
+    private func askForRunTime() {
+        guard readings?.app == .background,
+            runTimeEnd.map({ $0 <= Timestamp.now.monoMs }) ?? true,
+            let time = phone.beginWork()
+        else { return }
+        runTimeEnd = Timestamp.now.monoMs + UInt64(time)
+        appendPhone()
+        events.append(.tick)
+    }
+
+    private func endRunTime() {
+        guard runTimeEnd != nil else { return }
+        runTimeEnd = nil
+        phone.endWork()
+    }
+
+    private func deliver(
+        _ id: UUID, _ continuation: CheckedContinuation<Bool, Never>, within time: Duration
+    ) {
+        deliveries[id] = continuation
+        load()
+        startIfEnabled()
+        guard isStarted else { return endDelivery(id) }
+        let (s, attoseconds) = time.components
+        let ms = min(max(s, 0), 3600) * 1000 + max(attoseconds, 0) / 1_000_000_000_000_000
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(ms))) { self.endDelivery(id) }
+        if readings?.app != .foreground { runTimeEnd = Timestamp.now.monoMs + UInt64(ms) }
+        phoneChanged()
+        received(.tick)
+    }
+
+    private func endDelivery(_ id: UUID) {
+        deliveries.removeValue(forKey: id)?
+            .resume(returning: core.status(now: .now).storedUplinks == 0)
+    }
+}
+
+/// Names no device and no server.
+private let log = Logger(subsystem: "io.github.courier.mobile", category: "gateway")
+
+extension Timestamp {
+    /// The monotonic clock also counts while the phone sleeps.
+    static var now: Timestamp {
+        Timestamp(
+            monoMs: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000,
+            unixS: UInt64(max(0, Date().timeIntervalSince1970)))
+    }
+}

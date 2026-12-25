@@ -1,3 +1,7 @@
 /target
 /build
 .DS_Store
+/.build
+/.swiftpm
+/apple/Example/.build
+/apple/Example/.swiftpm

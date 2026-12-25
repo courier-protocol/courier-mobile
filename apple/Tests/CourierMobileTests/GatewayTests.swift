@@ -1,0 +1,208 @@
+import CourierMobileCore
+import CourierMobileTestKit
+import Foundation
+import Testing
+
+@testable import CourierMobile
+
+/// The gateway with its real queue, timer and file, and a simulated device and server.
+struct GatewayTests {
+    private let setup = Setup()
+    private var file: Data? { try? Data(contentsOf: setup.file.file) }
+
+    @Test func offByDefault() async throws {
+        let gateway = setup.gateway()
+        gateway.resume()
+        #expect(gateway.limits == defaultLimits() && gateway.status.state == .off)
+        #expect(await gateway.deliverStored(within: .seconds(20)))
+        gateway.setPosition(.init(latitude: 1, longitude: 2, accuracyM: nil))
+        gateway.setLimits { $0.minBatteryPercent = 30 }
+        #expect(gateway.limits.minBatteryPercent == 30)
+        #expect(setup.central.starts == 0 && setup.transport.requests == 0)
+    }
+
+    @Test func endToEnd() async throws {
+        let gateway = setup.gateway()
+        let updates = Task {
+            var states: [CourierGateway.RunState] = []
+            for await s in gateway.statusUpdates {
+                if states.last != s.state { states.append(s.state) }
+                if s.totals.uplinksForwarded > 0 { break }
+            }
+            return states
+        }
+        setup.send("one")
+        // The first status of the stream is `off`.
+        try await Task.sleep(for: .milliseconds(100))
+        gateway.setLimits {
+            $0.enabled = true
+            // The app can use the gateway here.
+            $0.cacheKib = gateway.limits.cacheKib
+        }
+        try await wait("no response") { setup.hasResponse(to: "one") }
+        #expect(setup.server.received() == [Data("one".utf8)])
+        let states = await updates.value
+        #expect(states.first == .off && states.last == .running)
+
+        gateway.setLimits { $0.enabled = false }
+        #expect(gateway.status.state == .off && !gateway.status.scanning)
+        #expect(setup.central.starts == 1)
+    }
+
+    /// Mobile data is off: the uplink waits in the file. A new process sends it in a background
+    /// task of the app.
+    @Test func restart() async throws {
+        setup.phone.change(Readings(network: .metered))
+        var gateway: CourierGateway? = setup.gateway()
+        gateway?.setLimits { $0.enabled = true }
+        setup.send("stored")
+        try await wait("no uplink") { gateway?.status.storedUplinks == 1 }
+        #expect(setup.transport.requests == 0)
+        #expect(await gateway?.deliverStored(within: .milliseconds(300)) == false)
+        // The change to the background saves at once.
+        let before = file
+        setup.phone.change(Readings(network: .metered, app: .background))
+        try await wait("no save") { file != before }
+        gateway = nil
+        try await wait("the gateway did not stop") { setup.central.stops == 1 }
+
+        // The sensors report late.
+        let phone = FakePhone(nil)
+        let next = setup.gateway(phone: phone, central: SimCentral(setup.device))
+        next.resume()
+        #expect(next.limits.enabled && next.status.storedUplinks == 1)
+        async let done = next.deliverStored(within: .seconds(25))
+        try await Task.sleep(for: .milliseconds(200))
+        phone.change(Readings(network: .unmetered, app: .background))
+        #expect(await done)
+        // The first uplink of a new device is a message of the handshake.
+        #expect(next.status.storedUplinks == 0 && next.status.totals.uplinksForwarded == 1)
+    }
+
+    /// CoreBluetooth ends no attempt on its own. The timer of the gateway does.
+    @Test func attemptWithoutResult() async throws {
+        let central = SimCentral(setup.device, isSilent: true)
+        let gateway = setup.gateway(central: central)
+        gateway.setLimits { $0.enabled = true }
+        setup.send("silent")
+        try await wait("the attempt did not end") { central.cancels == 1 }
+        #expect(gateway.status.totals.sessions == 0)
+    }
+
+    @Test func deliveryEnds() async throws {
+        let gateway = setup.gateway(phone: FakePhone(nil))
+        gateway.setLimits { $0.enabled = true }
+        let start = ContinuousClock.now
+        _ = await gateway.deliverStored(within: .milliseconds(200))
+        #expect(ContinuousClock.now - start >= .milliseconds(190))
+        let task = Task { await gateway.deliverStored(within: .seconds(3000)) }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        _ = await task.value
+        #expect(ContinuousClock.now - start < .seconds(20))
+    }
+
+    @Test func erase() async throws {
+        setup.phone.change(Readings(network: .offline))
+        let gateway = setup.gateway()
+        gateway.setLimits { $0.enabled = true }
+        setup.send("erased")
+        try await wait("no uplink") { gateway.status.storedUplinks == 1 }
+        gateway.erase()
+        #expect(gateway.status.storedUplinks == 0 && gateway.limits.enabled)
+        let saved = GatewayCore(
+            options: Options(platform: .ios, discovery: .profileL, allowPrivateAddresses: false),
+            saved: file, now: .now)
+        #expect(saved.limits().enabled && saved.status(now: .now).storedUplinks == 0)
+    }
+
+    /// The core gets the run time, and the system gets it back when the work ended.
+    @Test func runTimeInTheBackground() async throws {
+        let gateway = setup.gateway()
+        gateway.setLimits { $0.enabled = true }
+        try await wait("not running") { gateway.status.scanning }
+        #expect(setup.phone.begun == 0)
+        setup.phone.change(runTime: 20_000, Readings(network: .unmetered, app: .background))
+        try await wait("no end") { setup.phone.ended >= 1 }
+        #expect(setup.phone.begun >= 1)
+        #expect(gateway.status.pause == .background && !gateway.status.scanning)
+        setup.phone.change(Readings(network: .unmetered))
+        try await wait("not running again") { gateway.status.scanning }
+        #expect(setup.phone.begun == setup.phone.ended)
+    }
+
+    @Test func fileThatIsNotReadableYet() async throws {
+        setup.gateway().setLimits { $0.enabled = true }
+        let path = setup.file.file.path
+        let content = file
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+        let gateway = setup.gateway()
+        gateway.resume()
+        gateway.erase()
+        #expect(!gateway.limits.enabled)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        #expect(file == content)
+        // The gateway tries again without a call of the app.
+        try await wait("not loaded") { gateway.limits.enabled }
+        try await wait("not started") { gateway.status.scanning }
+    }
+
+    @Test func fileProperties() throws {
+        let store = setup.file
+        #expect(try store.read() == nil)
+        try store.write(Data([1]))
+        try store.write(Data([1, 2]))
+        #expect(try store.read() == Data([1, 2]))
+        let values = try store.directory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(values.isExcludedFromBackup == true)
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: store.directory.path) == ["state"])
+        // The simulator has no data protection and reports no class. Then this checks nothing.
+        let attributes = try FileManager.default.attributesOfItem(atPath: store.file.path)
+        if let protection = attributes[.protectionKey] as? FileProtectionType {
+            #expect(protection == .completeUntilFirstUserAuthentication)
+        }
+        try store.write(Data())
+        try store.write(Data())
+        #expect(try store.read() == nil)
+    }
+
+    /// Calls of the app from many threads while messages pass. A call into the core from a second
+    /// queue would stop the test.
+    @Test func callsFromManyThreads() async throws {
+        let gateway = setup.gateway()
+        gateway.setLimits { $0.enabled = true }
+        setup.send("busy")
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<8 {
+                group.addTask {
+                    for n in 0..<100 {
+                        gateway.setLimits { $0.sessionsPerHour = UInt16(100 + i + n) }
+                        _ = gateway.status
+                        gateway.setPosition(nil)
+                        gateway.resume()
+                        await Task.yield()
+                    }
+                }
+            }
+        }
+        try await wait("no response") { setup.hasResponse(to: "busy") }
+        #expect(setup.central.starts == 1)
+    }
+}
+
+/// The sensors of this computer or simulator report once and give no false battery state.
+@Test func sensors() async throws {
+    let phone = SystemPhone()
+    let queue = DispatchQueue(label: "test")
+    let (readings, stream) = AsyncStream.makeStream(of: Readings.self)
+    phone.start(queue: queue) { stream.yield($0) }
+    Task {
+        try? await Task.sleep(for: .seconds(20))
+        stream.finish()
+    }
+    var first = readings.makeAsyncIterator()
+    let r = try #require(await first.next())
+    #expect(r.batteryPercent.map { $0 <= 100 } ?? true)
+    queue.sync { phone.stop() }
+}
