@@ -25,6 +25,6 @@ for sdk in macosx:arm64-apple-macos13 iphoneos:arm64-apple-ios16 iphonesimulator
 done
 
 xcrun swiftc $flags $maps -o "$out/run" testkit/swift/main.swift "$dir"/*.swift \
-    target/debug/libcourier_mobile_testkit.a -framework Security -framework CoreFoundation \
+    "$target_dir/debug/libcourier_mobile_testkit.a" -framework Security -framework CoreFoundation \
     -Xlinker -w # The Rust objects name the SDK as the oldest version of macOS.
 "$out/run"
