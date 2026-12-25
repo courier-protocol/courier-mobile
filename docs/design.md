@@ -1,10 +1,10 @@
 # courier-mobile: design
 
 Status: design for version 1. The Rust core and the scripts for the bindings
-exist (work package A, results in Section 9.1). The Swift package and the
-Kotlin module do not exist yet (packages B and C). Where the code of
-package A showed that the design was wrong, this document has the corrected
-statement.
+exist (work package A, results in Section 9.1). The Swift package exists
+(package B, results in Section 9.2). Package C is the Kotlin module in
+`android/`. Where the code of package A or B showed that the design was
+wrong, this document has the corrected statement.
 
 courier-mobile is a library. It turns a phone app into a Courier gateway.
 It is the shared core for iOS and Android. It is not an app and it has no
@@ -271,8 +271,11 @@ and CoreBluetooth.
 
 The generated types are public in their module. An app that imports the
 adapter does not need them, except `Limits`, `LocationUse`, `Status` and the
-types in it. Package B decides how the Swift package hides the rest, for
-example with a target of its own.
+types in it. In the Swift package the generated file is the target
+`CourierMobileCore`. `CourierGateway` has type aliases for the types that an
+app needs, for example `CourierGateway.Limits`. `import CourierMobile` does
+not show the other types. An app that enables the Swift feature
+`MemberImportVisibility` must also import `CourierMobileCore`.
 
 ### 3.1. Object and functions
 
@@ -557,7 +560,8 @@ pub struct ScanPlan {
     /// UUIDs for the filter of the system in the list of service UUIDs.
     pub service_uuids: Vec<String>,
     /// UUIDs of service data. Android: a second filter of the system. iOS: the adapter
-    /// forwards a discovery only if it has service data for one of them.
+    /// forwards a discovery if it has service data for one of them, or if it lists one of
+    /// `service_uuids`. A discovery in the background can have a UUID and no service data.
     pub service_data_uuids: Vec<String>,
     /// The adapter reports every advertisement, not only the first one of a peripheral.
     pub duplicates: bool,
@@ -925,8 +929,9 @@ The process is new. The state machine has no sessions. Order of work:
 
 1. The app creates `CourierGateway` in its start code and calls `resume()`.
 2. The adapter reads the state file and creates the core.
-3. If the limits have `enabled` and `background`, the adapter creates the
-   `CBCentralManager` with the fixed restore identifier.
+3. If the limits have `enabled`, the adapter creates the `CBCentralManager`.
+   It sets the fixed restore identifier if the app has the background mode
+   `bluetooth-central`, because the system permits the identifier only then.
 4. `willRestoreState` gives the peripherals that the system kept. The
    adapter cancels each connection. A session cannot continue, because the
    frames before the relaunch are lost. The device offers its uplinks
@@ -1080,13 +1085,23 @@ The HTTP/1.1 code is in the core, once, with tests. Spec 6 requires
 HTTP/1.1 from every server. The cost of this choice: iOS opens one
 connection per exchange in version 1, with no reuse and no HTTP/2.
 
-Step 3 is the first thing that package B verifies: SNI with an IP
-endpoint, and a failed check for a wrong name. If Network.framework cannot
-do it, the fallback is `URLSession` with an ephemeral configuration, a
-check of the resolved addresses before the request, and a check of
-`remoteAddress` in the task metrics after it. That fallback does not meet
-"without a second resolution" and would be a documented deviation. The
-interface of the core is the same for both.
+Package B verified step 3 on macOS 26 and in the iOS 27.0 simulator, on the
+loopback interface. The endpoint is an IP address, and the first message of
+the client contains the server name. A certificate for another name, an
+unknown CA and a server with TLS 1.2 only give `NoConnection`. A fallback to
+`URLSession` is not necessary.
+
+More rules of the iOS transport:
+
+- If an address is not reachable, it tries the next one (10 s for each, in
+  the time limit of the exchange). After a TLS error it tries no other.
+- It uses no proxy of the system.
+- Without `Limits.metered` it prohibits expensive and constrained paths.
+  The network can change after the decision of the core.
+- The check of a certificate loads nothing from the network. A server must
+  send its complete chain.
+- Session tickets and resumption are switched off through the API. No test
+  looks at the bytes for this.
 
 ### 6.3. Mapping in the core
 
@@ -1282,8 +1297,8 @@ well, so the Swift tests use the same device and server.
 
 The library of the test kit contains the core and exports it again. A test
 program links `courier_mobile_testkit` only, not both libraries. The test kit
-also builds as a static library for `aarch64-apple-ios-sim`. It did not run
-there yet.
+also builds as a static library for `aarch64-apple-ios-sim`. The Swift tests
+run it there.
 
 The workspace copies the profile entries of the Courier repository for
 `lakers-shared` (`overflow-checks = false`). The Courier repository
@@ -1319,19 +1334,26 @@ requires this for every workspace that builds this crate.
 
 ### 8.3. Tests of the Swift package
 
-The adapter has two protocols inside: `Radio` and `Transport`. The
-CoreBluetooth and Network.framework classes implement them. The tests use
-other implementations.
+The adapter has three protocols inside: `Central` (with `Peripheral`),
+`Transport` and `Phone` (sensors and run time). The classes for
+CoreBluetooth, Network.framework and UIKit implement them. The tests use
+other implementations. The class `Radio` has the logic between the core and
+`Central`: links, write queues and the filter of discoveries. The tests run
+it with fakes.
 
-| Test | Radio | Transport | Runs on |
+| Test | Central | Transport | Runs on |
 |------|-------|-----------|---------|
 | End to end through the real queue, timer and store | `SimDevice` | `SimServer` | macOS host with `swift test`, iOS simulator with `xcodebuild test` |
 | Restart: a new `CourierGateway` on the same directory sends the stored uplink | `SimDevice` | `SimServer` | Both |
-| The state file has the protection class and the backup flag | none | none | iOS simulator |
+| `Radio`: order of events, waiting writes, Bluetooth off, late events, the dictionary of an advertisement | fake | none | Both |
+| Mobile data off, run time in the background, `deliverStored`, `erase`, an attempt without a result | `SimDevice` | `SimServer` | Both |
+| A state file that is not readable yet stays as it is, and the gateway reads it later | `SimDevice` | none | Both |
+| The state file has the backup flag. The simulator reports no protection class, so the class is not verified | none | none | Both |
 | `NWConnection` transport against `TlsServer`: success, wrong name, unknown CA, TLS 1.2 only, redirect, body above the limit, address that the filter refuses | none | real | macOS host, iOS simulator |
 | Calls into the core come from one queue | `SimDevice` | `SimServer` | Both. A debug check in the adapter fails the test |
 
-The tests never create a `CBCentralManager`. The class that does is
+`scripts/test-apple.sh` runs all of them. The tests never create a
+`CBCentralManager`. The class that does is
 compiled for the simulator and is not executed. The CoreBluetooth code is
 therefore the part of the Swift package without any test before a phone
 exists. It is kept small for this reason: it only moves values between
@@ -1415,7 +1437,7 @@ Results on 2026-12-26 (macOS, rustc 1.100.1, Xcode 27.2):
 Not tested in A: Android targets (no NDK), the bindings on Android, any
 code on an iPhone or in the simulator.
 
-Notes for B: `scripts/build-apple.sh` writes the libraries to `build/apple`.
+Notes for B: `scripts/build-apple.sh` writes the XCFramework to `build/apple`.
 The tests link the library of the test kit instead (Section 8.1).
 Notes for C: generated packages are `io.github.courier.mobile.core` and
 `io.github.courier.mobile.testkit`, set in `core/uniffi.toml` and
@@ -1439,6 +1461,27 @@ Acceptance criteria:
 5. The public interface equals Section 1.4.
 6. No file contains a Courier UUID, a Courier path or CBOR code.
 7. The report says plainly that the CoreBluetooth class did not run.
+
+Results on 2026-12-26 (Xcode 27.2, Swift 6.4.2, simulator with iOS 27.0):
+
+1. `scripts/test-apple.sh` passes: 24 tests on macOS and the same 24 in the
+   simulator, the build for iPhone without signing, and the lint. Swift 6
+   mode, warnings are errors.
+2. The XCFramework has the slices `ios-arm64`, `ios-arm64-simulator` and
+   `macos-arm64`. Computers with an Intel processor are not supported.
+3. `apple/Example` is an app with one switch. It uses the package as an app
+   does. It starts in the simulator with the gateway off. The executable has
+   1.3 MB with the core (release build, arm64).
+4. The tests link the library of the test kit. The variable
+   `COURIER_MOBILE_TESTING=1` selects it in `Package.swift`.
+
+Not run: `SystemCentral.swift` (CoreBluetooth), the end of the run time that
+iOS gives, state restoration, the transport on the Internet or on a mobile
+network, and every version of iOS other than 27.0.
+
+Use: run `scripts/build-apple.sh`, then add the directory of the repository
+as a local package. The generated Swift file and the library are not in Git,
+so an app cannot use the URL of the repository.
 
 ### 9.3. Package C: Kotlin module
 
@@ -1498,7 +1541,10 @@ iOS, with the measurement app of the Courier project first:
    and how long does the relaunch take?
 7. How long do connect, service discovery and the first notification take?
    The limit of 6 s in Section 4.3 depends on it.
-8. Which ATT MTU do current phones negotiate?
+8. Which ATT MTU do current phones negotiate? Is it final when the service
+   discovery ends? CoreBluetooth reports no change, and the adapter reads
+   the value once. Is `canSendWriteWithoutResponse` true before the first
+   write? The adapter waits for it.
 9. Does the scan in the background work on the phone models of 2025 [R]?
 
 Android:
