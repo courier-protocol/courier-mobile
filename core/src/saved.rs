@@ -315,7 +315,7 @@ mod tests {
         guard.session_ended(Eid::short([1; 6]), NOW);
         guard.new_machine();
         guard.session_started(NOW);
-        guard.check(&name, NOW);
+        guard.check(&name, 0, NOW);
         guard.check_failed(&name, NOW);
         Saved {
             unix_s: 1_800_000_000,

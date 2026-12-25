@@ -606,6 +606,12 @@ impl Inner {
     }
 
     fn apply_policy(&mut self, out: &mut Vec<Action>) {
+        // Offline first: a request that ended with the suspension must not count as a failed
+        // consent check of its name.
+        if self.online && !self.may_send() {
+            self.online = false;
+            self.feed(GwEvent::Online(false), out);
+        }
         let active = self.limits.enabled && self.pause().is_none();
         if !active || self.is_late(LAST_SAVE) {
             self.end_links(out);
@@ -804,7 +810,8 @@ impl Inner {
         let refuse = |e| Some((request, Err(e)));
         let (name, uplinks) = match &net {
             NetRequest::Consent { name } => {
-                match self.guard.check(name, self.now) {
+                let checks = self.exchanges.values().filter(|x| x.kind == Kind::Consent);
+                match self.guard.check(name, checks.count(), self.now) {
                     Check::Run => self.mark_dirty(),
                     Check::Failed => return refuse(NetError::Failed),
                     Check::Later => return refuse(NetError::Offline),
@@ -830,6 +837,8 @@ impl Inner {
             let most = self.metered_left().max(METERED_RESPONSE_MIN);
             let most = u32::try_from(most).unwrap_or(u32::MAX);
             http.max_response_bytes = http.max_response_bytes.min(most);
+            // The count of the day must survive the end of the process.
+            self.mark_dirty();
         }
         self.next_exchange += 1;
         self.exchanges.insert(
@@ -859,6 +868,7 @@ impl Inner {
         self.totals.bytes_received += bytes;
         if x.metered {
             self.metered_bytes += bytes;
+            self.mark_dirty();
         }
         let result = http::result(x.kind, x.max, result);
         match &result {

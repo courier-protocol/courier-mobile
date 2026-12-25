@@ -110,8 +110,9 @@ impl Guard {
     }
 
     /// Counts every check, also the ones for names that passed before. This is stricter than spec
-    /// 6.1, which limits the checks for new names.
-    pub fn check(&mut self, name: &ServerName, now: Instant) -> Check {
+    /// 6.1, which limits the checks for new names. `running` is the number of checks without a
+    /// result: each of them can fail.
+    pub fn check(&mut self, name: &ServerName, running: usize, now: Instant) -> Check {
         if self
             .failed_names
             .get(name)
@@ -120,7 +121,7 @@ impl Guard {
             return Check::Failed;
         }
         if self.checks.count(now) >= CONSENT_NEW_TOTAL_PER_HOUR as usize
-            || self.failed_checks.count(now) >= CONSENT_NEW_FAILED_PER_HOUR as usize
+            || self.failed_checks.count(now) + running >= CONSENT_NEW_FAILED_PER_HOUR as usize
         {
             return Check::Later;
         }
@@ -168,36 +169,37 @@ mod tests {
     #[test]
     fn failed_name_blocks_and_the_time_doubles() {
         let mut g = Guard::default();
-        assert_eq!(g.check(&name(0), t(0)), Check::Run);
+        assert_eq!(g.check(&name(0), 0, t(0)), Check::Run);
         g.check_failed(&name(0), t(0));
-        assert_eq!(g.check(&name(0), t(299)), Check::Failed);
-        assert_eq!(g.check(&name(0), t(300)), Check::Run);
+        assert_eq!(g.check(&name(0), 0, t(299)), Check::Failed);
+        assert_eq!(g.check(&name(0), 0, t(300)), Check::Run);
         g.check_failed(&name(0), t(300));
-        assert_eq!(g.check(&name(0), t(899)), Check::Failed);
+        assert_eq!(g.check(&name(0), 0, t(899)), Check::Failed);
         for _ in 0..100 {
             g.check_failed(&name(0), t(300));
         }
         assert_eq!(g.failed_names[&name(0)].until, t(300 + 86_400));
         g.check_passed(&name(0));
         g.failed_checks.0.clear();
-        assert_eq!(g.check(&name(0), t(900)), Check::Run);
+        assert_eq!(g.check(&name(0), 0, t(900)), Check::Run);
     }
 
     #[test]
     fn checks_per_hour() {
         let mut g = Guard::default();
         for i in 0..30 {
-            assert_eq!(g.check(&name(i), t(i as u64)), Check::Run);
+            assert_eq!(g.check(&name(i), 0, t(i as u64)), Check::Run);
         }
-        assert_eq!(g.check(&name(30), t(3599)), Check::Later);
-        assert_eq!(g.check(&name(30), t(3600)), Check::Run);
-        assert_eq!(g.check(&name(31), t(3600)), Check::Later);
+        assert_eq!(g.check(&name(30), 0, t(3599)), Check::Later);
+        assert_eq!(g.check(&name(30), 0, t(3600)), Check::Run);
+        assert_eq!(g.check(&name(31), 0, t(3600)), Check::Later);
         let mut g = Guard::default();
         for i in 0..10 {
             g.check_failed(&name(i), t(0));
         }
-        assert_eq!(g.check(&name(10), t(3599)), Check::Later);
-        assert_eq!(g.check(&name(10), t(3600)), Check::Run);
+        assert_eq!(g.check(&name(10), 0, t(3599)), Check::Later);
+        assert_eq!(g.check(&name(10), 10, t(3600)), Check::Later);
+        assert_eq!(g.check(&name(10), 0, t(3600)), Check::Run);
     }
 
     #[test]
