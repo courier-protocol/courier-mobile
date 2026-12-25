@@ -1,0 +1,205 @@
+@file:OptIn(CourierPlatformApi::class)
+
+package io.github.courier.mobile
+
+import io.github.courier.mobile.core.AppState
+import io.github.courier.mobile.core.HttpRequest
+import io.github.courier.mobile.core.HttpResult
+import io.github.courier.mobile.core.NetworkState
+import io.github.courier.mobile.core.PauseReason
+import io.github.courier.mobile.core.RunState
+import io.github.courier.mobile.testkit.ServerMode
+import io.github.courier.mobile.testkit.SimDevice
+import io.github.courier.mobile.testkit.SimServer
+import io.github.courier.mobile.testkit.TlsServer
+import io.github.courier.mobile.testkit.pair
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.runBlocking
+
+private const val NAME = "iot.example.com"
+
+class GatewayTest {
+    private val directory: File = Files.createTempDirectory("courier").toFile()
+    private val server = SimServer(NAME, 1uL)
+    private val device = SimDevice(1uL, monoMs()).also { pair(it, server, monoMs()) }
+    private val message = "from kotlin".toByteArray()
+    private val queues = mutableListOf<ThreadQueue>()
+    private val open = mutableListOf<CourierGateway>()
+
+    private class Phone(
+        val gateway: CourierGateway,
+        val queue: ThreadQueue,
+        val radio: SimRadio,
+        val sensors: FakeSensors,
+    )
+
+    /** One process of an app on the same directory. */
+    private fun process(
+        state: io.github.courier.mobile.core.PhoneState = phone(),
+        device: SimDevice? = this.device,
+        transport: Transport = SimTransport(server),
+        configuration: Configuration = Configuration(),
+    ): Phone {
+        val queue = ThreadQueue().also(queues::add)
+        val radio = SimRadio(queue, device)
+        val sensors = FakeSensors(state)
+        val parts = PlatformParts(queue, clock, radio, transport, FileStore(directory), sensors)
+        val gateway = CourierGateway(configuration, parts).also(open::add)
+        return Phone(gateway, queue, radio, sensors)
+    }
+
+    /**
+     * A message of the device that waits in the phone. The device and the server need one
+     * exchange first: before it, the phone only carries the handshake.
+     */
+    private fun storeAMessage(p: Phone) {
+        val hello = "hello".toByteArray()
+        assertTrue(device.uplink(monoMs(), hello))
+        p.gateway.setLimits { it.copy(enabled = true) }
+        await("first response") { device.responses(hello).isNotEmpty() }
+        await("end of the session") { p.gateway.status.value.openSessions == 0u }
+        p.queue.sync { p.sensors.change(phone(network = NetworkState.OFFLINE)) }
+        // The gateway does not connect to the same device again for 60 s.
+        skippedMs += 61_000uL
+        assertTrue(device.uplink(monoMs(), message))
+        await("stored uplink") {
+            val s = p.queue.sync { p.gateway.status.value }
+            s.storedUplinks == 1u && s.openSessions == 0u
+        }
+    }
+
+    @AfterTest
+    fun end() {
+        open.forEach { it.close() }
+        queues.forEach { assertEquals(emptyList<Throwable>(), it.errors) }
+        directory.deleteRecursively()
+    }
+
+    @Test
+    fun offByDefault() {
+        val p = process()
+        p.gateway.resume()
+        Thread.sleep(200)
+        assertEquals(RunState.OFF, p.gateway.status.value.state)
+        assertNull(p.queue.sync { p.radio.plan })
+        assertFalse(p.gateway.limits.enabled)
+    }
+
+    @Test
+    fun messageFromDeviceToServerAndBack() {
+        assertTrue(device.uplink(monoMs(), message))
+        val p = process()
+        p.gateway.setLimits { it.copy(enabled = true) }
+        assertTrue(p.gateway.limits.enabled)
+        await("response") { device.responses(message).isNotEmpty() }
+        assertContentEquals(message, server.received().single())
+        await("status") { p.gateway.status.value.totals.uplinksForwarded > 0uL }
+        assertTrue(File(directory, "state").length() > 0)
+    }
+
+    @Test
+    fun messageThroughHttps() {
+        TlsServer(server, NAME, ServerMode.COURIER).use { https ->
+            val configuration = Configuration(
+                additionalTrustAnchors = listOf(https.caCertificate()),
+                fixedAddresses = mapOf(NAME to FixedAddress("127.0.0.1", https.port().toInt())),
+                allowPrivateAddresses = true,
+            )
+            val transport = OkHttpTransport(configuration, { true }, { emptyList() })
+            assertTrue(device.uplink(monoMs(), message))
+            val p = process(transport = transport, configuration = configuration)
+            p.gateway.setLimits { it.copy(enabled = true) }
+            await("response") { device.responses(message).isNotEmpty() }
+            assertContentEquals(message, server.received().single())
+        }
+    }
+
+    @Test
+    fun anotherNetworkReachesTheTransport() {
+        val transport = SimTransport(server)
+        val p = process(device = null, transport = transport)
+        p.gateway.resume()
+        p.queue.sync { p.sensors.changeNetwork() }
+        assertEquals(1, transport.networkChanges)
+    }
+
+    @Test
+    fun aClosedGatewayDoesNotBlock() = runBlocking<Unit> {
+        val p = process(device = null)
+        p.gateway.close()
+        p.gateway.close()
+        assertFalse(p.gateway.deliverStored(1.seconds))
+        assertFailsWith<IllegalStateException> { p.gateway.limits }
+    }
+
+    @Test
+    fun aNewProcessSendsTheStoredUplink() {
+        val first = process()
+        storeAMessage(first)
+        first.gateway.close()
+        assertEquals(1, server.received().size)
+
+        val second = process(device = null)
+        second.gateway.resume()
+        await("uplink at the server") { server.received().size == 2 }
+        assertContentEquals(message, server.received().last())
+    }
+
+    @Test
+    fun aBackgroundTaskDeliversStoredMessages() = runBlocking {
+        val p = process()
+        storeAMessage(p)
+        p.queue.sync { p.sensors.change(phone(NetworkState.OFFLINE, AppState.BACKGROUND)) }
+        assertEquals(PauseReason.BACKGROUND, p.gateway.status.value.pause)
+        assertFalse(p.gateway.deliverStored(5.seconds))
+        p.queue.sync { p.sensors.change(phone(NetworkState.UNMETERED, AppState.BACKGROUND)) }
+        assertTrue(p.gateway.deliverStored(20.seconds))
+        assertContentEquals(message, server.received().last())
+    }
+
+    @Test
+    fun aDamagedFileSwitchesTheGatewayOff() {
+        val first = process(device = null)
+        first.gateway.setLimits { it.copy(enabled = true) }
+        first.gateway.close()
+        assertTrue(process(device = null).gateway.limits.enabled)
+        val file = File(directory, "state")
+        file.writeBytes(file.readBytes().dropLast(1).toByteArray())
+        assertFalse(process(device = null).gateway.limits.enabled)
+    }
+
+    @Test
+    fun eraseKeepsTheLimits() {
+        assertTrue(device.uplink(monoMs(), message))
+        val p = process(state = phone(network = NetworkState.OFFLINE))
+        p.gateway.setLimits { it.copy(enabled = true) }
+        await("stored uplink") { p.gateway.status.value.storedUplinks == 1u }
+        p.gateway.erase()
+        assertTrue(p.gateway.limits.enabled)
+        await("empty cache") { p.gateway.status.value.storedUplinks == 0u }
+    }
+
+    @Test
+    fun anExchangeWithoutAResultDoesNotBlockADelivery() = runBlocking<Unit> {
+        val silent = object : Transport {
+            override fun exchange(request: HttpRequest, done: (HttpResult) -> Unit) {}
+            override fun networkChanged() {}
+            override fun close() {}
+        }
+        assertTrue(device.uplink(monoMs(), message))
+        val p = process(transport = silent)
+        p.gateway.setLimits { it.copy(enabled = true) }
+        await("stored uplink") { p.gateway.status.value.storedUplinks == 1u }
+        assertFalse(p.gateway.deliverStored(1.seconds))
+    }
+}

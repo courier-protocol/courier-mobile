@@ -11,4 +11,4 @@ out=build/check-kotlin
 rm -rf "$out"; mkdir -p "$out"
 ${KOTLINC:-kotlinc} -Werror -nowarn -classpath "$JNA_JAR" -include-runtime -d "$out/run.jar" \
     $(find "$bindings/courier-mobile-testkit/io" -name '*.kt') testkit/kotlin/Main.kt
-"$JAVA_HOME/bin/java" -Djna.library.path=target/debug -cp "$out/run.jar:$JNA_JAR" MainKt
+"$JAVA_HOME/bin/java" -Djna.library.path="$target_dir/debug" -cp "$out/run.jar:$JNA_JAR" MainKt
