@@ -1,0 +1,203 @@
+public protocol GatewayCoreProtocol: AnyObject, Sendable
+open class GatewayCore: GatewayCoreProtocol, @unchecked Sendable
+public convenience init(options: Options, saved: Data?, now: Timestamp)
+open func erase(now: Timestamp) -> Step
+open func handle(now: Timestamp, event: Event) -> Step
+open func limits() -> Limits
+open func setLimits(now: Timestamp, limits: Limits) -> Step
+open func status(now: Timestamp) -> Status
+public struct FfiConverterTypeGatewayCore: FfiConverter
+public func FfiConverterTypeGatewayCore_lift(_ handle: UInt64) throws -> GatewayCore
+public struct Header: Equatable, Hashable
+    public var name: String
+    public var value: String
+public struct FfiConverterTypeHeader: FfiConverterRustBuffer
+public func FfiConverterTypeHeader_lift(_ buf: RustBuffer) throws -> Header
+public struct HttpRequest: Equatable, Hashable
+    public var host: String
+    public var method: HttpMethod
+    public var path: String
+    public var headers: [Header]
+    public var body: Data
+    public var maxResponseBytes: UInt32
+    public var timeoutMs: UInt32
+public struct FfiConverterTypeHttpRequest: FfiConverterRustBuffer
+public func FfiConverterTypeHttpRequest_lift(_ buf: RustBuffer) throws -> HttpRequest
+public struct Limits: Equatable, Hashable
+    public var enabled: Bool
+    public var background: Bool
+    public var metered: Bool
+    public var meteredKibPerDay: UInt32
+    public var onlyWhileCharging: Bool
+    public var minBatteryPercent: UInt8
+    public var sessionsPerHour: UInt16
+    public var location: LocationUse
+    public var cacheKib: UInt32
+public struct FfiConverterTypeLimits: FfiConverterRustBuffer
+public func FfiConverterTypeLimits_lift(_ buf: RustBuffer) throws -> Limits
+public struct Options: Equatable, Hashable
+    public var platform: Platform
+    public var discovery: DiscoveryFormat
+    public var allowPrivateAddresses: Bool
+public struct FfiConverterTypeOptions: FfiConverterRustBuffer
+public func FfiConverterTypeOptions_lift(_ buf: RustBuffer) throws -> Options
+public struct PhoneState: Equatable, Hashable
+    public var bluetooth: BluetoothState
+    public var network: NetworkState
+    public var batteryPercent: UInt8?
+    public var charging: Bool
+    public var powerSaver: Bool
+    public var app: AppState
+    public var runTimeLeftMs: UInt32?
+public struct FfiConverterTypePhoneState: FfiConverterRustBuffer
+public func FfiConverterTypePhoneState_lift(_ buf: RustBuffer) throws -> PhoneState
+public struct Position: Equatable, Hashable
+    public var latitude: Double
+    public var longitude: Double
+    public var accuracyM: UInt32?
+public struct FfiConverterTypePosition: FfiConverterRustBuffer
+public func FfiConverterTypePosition_lift(_ buf: RustBuffer) throws -> Position
+public struct ScanPlan: Equatable, Hashable
+    public var serviceUuids: [String]
+    public var serviceDataUuids: [String]
+    public var duplicates: Bool
+public struct FfiConverterTypeScanPlan: FfiConverterRustBuffer
+public func FfiConverterTypeScanPlan_lift(_ buf: RustBuffer) throws -> ScanPlan
+public struct ServiceData: Equatable, Hashable
+    public var uuid: String
+    public var data: Data
+public struct FfiConverterTypeServiceData: FfiConverterRustBuffer
+public func FfiConverterTypeServiceData_lift(_ buf: RustBuffer) throws -> ServiceData
+public struct Status: Equatable, Hashable
+    public var state: RunState
+    public var pause: PauseReason?
+    public var forwarding: Bool
+    public var scanning: Bool
+    public var sessionLimitReached: Bool
+    public var openSessions: UInt32
+    public var storedUplinks: UInt32
+    public var storedDownlinks: UInt32
+    public var storedBytes: UInt32
+    public var servers: UInt32
+    public var meteredBytesToday: UInt64
+    public var totals: Totals
+public struct FfiConverterTypeStatus: FfiConverterRustBuffer
+public func FfiConverterTypeStatus_lift(_ buf: RustBuffer) throws -> Status
+public struct Step: Equatable, Hashable
+    public var actions: [Action]
+    public var wakeAtMonoMs: UInt64?
+    public var statusChanged: Bool
+    public var idle: Bool
+public struct FfiConverterTypeStep: FfiConverterRustBuffer
+public func FfiConverterTypeStep_lift(_ buf: RustBuffer) throws -> Step
+public struct Timestamp: Equatable, Hashable
+    public var monoMs: UInt64
+    public var unixS: UInt64
+public struct FfiConverterTypeTimestamp: FfiConverterRustBuffer
+public func FfiConverterTypeTimestamp_lift(_ buf: RustBuffer) throws -> Timestamp
+public struct Totals: Equatable, Hashable
+    public var sinceUnixS: UInt64
+    public var sessions: UInt64
+    public var uplinksForwarded: UInt64
+    public var downlinksReceived: UInt64
+    public var requests: UInt64
+    public var failedRequests: UInt64
+    public var bytesSent: UInt64
+    public var bytesReceived: UInt64
+    public var lastSyncUnixS: UInt64?
+public struct FfiConverterTypeTotals: FfiConverterRustBuffer
+public func FfiConverterTypeTotals_lift(_ buf: RustBuffer) throws -> Totals
+public enum Action: Equatable, Hashable
+    case scan(plan: ScanPlan?)
+    case connect(peer: String, serviceUuid: String, characteristicUuid: String)
+    case write(peer: String, frame: Data)
+    case disconnect(peer: String)
+    case http(id: UInt64, request: HttpRequest)
+    case save(state: Data)
+public struct FfiConverterTypeAction: FfiConverterRustBuffer
+public func FfiConverterTypeAction_lift(_ buf: RustBuffer) throws -> Action
+public enum AppState: Equatable, Hashable
+    case foreground
+    case background
+public struct FfiConverterTypeAppState: FfiConverterRustBuffer
+public func FfiConverterTypeAppState_lift(_ buf: RustBuffer) throws -> AppState
+public enum BluetoothState: Equatable, Hashable
+    case ready
+    case off
+    case denied
+    case unsupported
+public struct FfiConverterTypeBluetoothState: FfiConverterRustBuffer
+public func FfiConverterTypeBluetoothState_lift(_ buf: RustBuffer) throws -> BluetoothState
+public enum DiscoveryFormat: Equatable, Hashable
+    case profileL
+public struct FfiConverterTypeDiscoveryFormat: FfiConverterRustBuffer
+public func FfiConverterTypeDiscoveryFormat_lift(_ buf: RustBuffer) throws -> DiscoveryFormat
+public enum Event: Equatable, Hashable
+    case tick
+    case phone(state: PhoneState)
+    case discovered(peer: String,serviceUuids: [String], serviceData: [ServiceData], rssi: Int16?,connectable: Bool?)
+    case connected(peer: String, attMtu: UInt16)
+    case connectFailed(peer: String)
+    case mtuChanged(peer: String, attMtu: UInt16)
+    case frame(peer: String, data: Data)
+    case writesDone(peer: String)
+    case disconnected(peer: String)
+    case http(id: UInt64, result: HttpResult)
+    case position(position: Position?)
+public struct FfiConverterTypeEvent: FfiConverterRustBuffer
+public func FfiConverterTypeEvent_lift(_ buf: RustBuffer) throws -> Event
+public enum Http1Decoded: Equatable, Hashable
+    case more
+    case done(result: HttpResult)
+public struct FfiConverterTypeHttp1Decoded: FfiConverterRustBuffer
+public func FfiConverterTypeHttp1Decoded_lift(_ buf: RustBuffer) throws -> Http1Decoded
+public enum HttpMethod: Equatable, Hashable
+    case get
+    case post
+public struct FfiConverterTypeHttpMethod: FfiConverterRustBuffer
+public func FfiConverterTypeHttpMethod_lift(_ buf: RustBuffer) throws -> HttpMethod
+public enum HttpResult: Equatable, Hashable
+    case response(status: UInt16, contentType: String?, retryAfter: String?, body: Data)
+    case noConnection
+    case offline
+    case failed
+public struct FfiConverterTypeHttpResult: FfiConverterRustBuffer
+public func FfiConverterTypeHttpResult_lift(_ buf: RustBuffer) throws -> HttpResult
+public enum LocationUse: Equatable, Hashable
+    case off
+    case coarse
+    case exact
+public struct FfiConverterTypeLocationUse: FfiConverterRustBuffer
+public func FfiConverterTypeLocationUse_lift(_ buf: RustBuffer) throws -> LocationUse
+public enum NetworkState: Equatable, Hashable
+    case offline
+    case unmetered
+    case metered
+public struct FfiConverterTypeNetworkState: FfiConverterRustBuffer
+public func FfiConverterTypeNetworkState_lift(_ buf: RustBuffer) throws -> NetworkState
+public enum PauseReason: Equatable, Hashable
+    case bluetoothOff
+    case bluetoothDenied
+    case bluetoothUnsupported
+    case battery
+    case notCharging
+    case powerSaver
+    case background
+public struct FfiConverterTypePauseReason: FfiConverterRustBuffer
+public func FfiConverterTypePauseReason_lift(_ buf: RustBuffer) throws -> PauseReason
+public enum Platform: Equatable, Hashable
+    case ios
+    case android
+public struct FfiConverterTypePlatform: FfiConverterRustBuffer
+public func FfiConverterTypePlatform_lift(_ buf: RustBuffer) throws -> Platform
+public enum RunState: Equatable, Hashable
+    case off
+    case running
+    case paused
+    case fault
+public struct FfiConverterTypeRunState: FfiConverterRustBuffer
+public func FfiConverterTypeRunState_lift(_ buf: RustBuffer) throws -> RunState
+public func allowedAddresses(resolved: [String], ownPrefixes: [String], allowPrivate: Bool) -> [String]
+public func defaultLimits() -> Limits
+public func http1Decode(received: Data, closed: Bool, maxBody: UInt32) -> Http1Decoded
+public func http1Encode(request: HttpRequest) -> Data
