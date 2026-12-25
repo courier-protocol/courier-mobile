@@ -1,0 +1,1438 @@
+# courier-mobile: design
+
+Status: design for version 1. No code exists yet. This document is the plan
+for the work packages A, B and C in Section 9.
+
+courier-mobile is a library. It turns a phone app into a Courier gateway.
+It is the shared core for iOS and Android. It is not an app and it has no
+user interface.
+
+Section numbers such as "spec 6.1" refer to `spec.md` of the Courier
+repository. Issue numbers such as R-16 refer to `issues.md` of that
+repository.
+
+## 0. State of the facts
+
+A gateway in the background does not work today. The reasons:
+
+- The advertising format for scanning in the background on iOS is not
+  decided (R-16). Profile L, the only profile that can be on air, has no
+  list of service UUIDs. iOS filters by this list in the background.
+- No part of this design ran on a phone. The measurement app for iOS
+  background scanning exists and did not run yet.
+
+Version 1 therefore has this scope: a gateway that works while the app is
+in the foreground, and an interface that does not change when the
+background format is decided. All statements about the background in this
+document are a design, not a property of a product.
+
+Marks for platform facts in this document:
+
+| Mark | Meaning |
+|------|---------|
+| [O] | Official documentation of the platform owner, read on 2026-12-25 (Section 10 says how) |
+| [R] | Reported by developers or by engineers of the platform owner in a forum. Not a guarantee |
+| [N] | Not verified. An assumption of this design |
+
+Section 10 lists the sources.
+
+## 1. What the library does for an app
+
+### 1.1. In the words of an app developer
+
+You add one package to your app. Your app shows one switch to the user.
+While the switch is on, the phone does this:
+
+1. It looks for Courier devices near the phone with Bluetooth.
+2. It connects to a device that has a message, and takes the message.
+3. It sends the message to the server that the device names, over HTTPS.
+4. It brings the answer of the server back to the device.
+5. Without Internet access it keeps the messages and sends them later.
+
+The phone cannot read the messages. They are encrypted between the device
+and its server. The library holds no keys of devices.
+
+The library decides nothing for the user. It is off until your app switches
+it on. Your app sets limits for battery, mobile data and location. The
+library reports a status and counters, so your app can show what happens.
+
+What you must do in the app:
+
+- Ask the user before you switch the gateway on (Section 7.5).
+- Add the Bluetooth usage text (iOS) or the Bluetooth permissions (Android).
+- Create the gateway object at app start. The system can start the app
+  again for a Bluetooth event.
+
+What the library does not do:
+
+- It shows no user interface and no notification.
+- It asks for no location permission. If the user allows location, your app
+  gives positions to the library.
+- It registers no background tasks and starts no foreground service.
+
+### 1.2. Smallest app code for iOS
+
+```swift
+import CourierMobile
+import SwiftUI
+
+@main
+struct DemoApp: App {
+    // Create the gateway at app start. It continues with the stored choice of the user.
+    private let gateway = CourierGateway()
+
+    init() { gateway.resume() }
+
+    var body: some Scene {
+        WindowGroup { GatewaySwitch(gateway: gateway) }
+    }
+}
+
+struct GatewaySwitch: View {
+    let gateway: CourierGateway
+    @State private var on = false
+
+    var body: some View {
+        Toggle("Forward messages of devices near me", isOn: Binding(
+            get: { on },
+            set: { value in
+                on = value
+                gateway.setLimits { $0.enabled = value }
+            }))
+            .onAppear { on = gateway.limits.enabled }
+    }
+}
+```
+
+`Info.plist` needs `NSBluetoothAlwaysUsageDescription`. It needs the
+background mode `bluetooth-central` only if the app lets the user enable
+`Limits.background`.
+
+iOS shows the Bluetooth permission dialog when the library creates its
+`CBCentralManager`. The library creates it when `enabled` becomes true for
+the first time. The dialog is therefore a result of the action of the user.
+
+### 1.3. Smallest app code for Android
+
+```kotlin
+class DemoApp : Application() {
+    lateinit var gateway: CourierGateway
+
+    override fun onCreate() {
+        super.onCreate()
+        // Create the gateway at app start. It continues with the stored choice of the user.
+        gateway = CourierGateway(this)
+        gateway.resume()
+    }
+}
+
+// In the activity, after the user gave BLUETOOTH_SCAN and BLUETOOTH_CONNECT:
+fun onSwitch(on: Boolean) {
+    (application as DemoApp).gateway.setLimits { it.copy(enabled = on) }
+}
+```
+
+The manifest of the library declares `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`
+and `INTERNET`. The app asks for the runtime permissions, because a request
+needs an activity. Without the permissions the status is
+`Paused(BluetoothDenied)`.
+
+### 1.4. Public interface of the two adapters
+
+Both adapters have the same small surface. The names follow the language.
+
+| Member | Use |
+|--------|-----|
+| `CourierGateway(configuration)` | Creates the gateway. Reads the stored state. Starts nothing |
+| `resume()` | Continues with the stored limits. Call it at every app start |
+| `limits`, `setLimits { }` | Reads and changes the limits of the user (Section 3.4) |
+| `status`, `statusUpdates` | Status and counters (Section 3.7). A stream on iOS, a `StateFlow` on Android |
+| `setPosition(position)` | Position from the app, used only if the user allows location |
+| `deliverStored(within:)` | Sends stored messages now. For a background task of the app (Section 6.5) |
+| `erase()` | Deletes all stored messages and names |
+
+`configuration` holds the choices of the app developer: additional trust
+anchors and a table of fixed addresses for a private deployment or a test,
+and the switch `allowPrivateAddresses` (spec 6.1, step 2).
+
+## 2. Division of work
+
+```
++----------------------- app --------------------------+
+|  switch, limits, status view, consent text           |
++-------------------------+----------------------------+
+                          |
++-------------------------v----------------------------+
+|  adapter: Swift package / Kotlin module              |
+|  one serial queue, Bluetooth, HTTPS, file, sensors   |
++-------------------------+----------------------------+
+                          |  UniFFI: events in, actions out
++-------------------------v----------------------------+
+|  courier-mobile-core (Rust)                          |
+|  policy of the phone, discovery format, HTTP mapping,|
+|  saved state, counters                               |
+|  +------------------------------------------------+  |
+|  |  courier-gateway (Rust, unchanged)             |  |
+|  |  sessions, consent, sync, caches               |  |
+|  +------------------------------------------------+  |
++------------------------------------------------------+
+```
+
+### 2.1. Rust core (`courier-mobile-core`)
+
+The core owns every decision. It has no I/O, no clock and no thread.
+
+- It owns one `courier_gateway::Gateway` and translates between the
+  interface of Section 3 and `Event` and `Action` of that crate.
+- It maps the peer identifiers of the platform to `BleAddr` and `ConnId`
+  (Section 2.4).
+- It holds the discovery format: the scan plan and the parser of
+  discoveries (Section 5).
+- It maps `NetRequest` to an HTTP request and an HTTP response to
+  `NetResult`: paths, headers, CBOR, status codes, size limits (spec 6,
+  6.4). The adapters contain no Courier paths and no CBOR.
+- It applies the limits of the user: on and off, battery, metered data,
+  location, sessions per hour, cache size.
+- It decides the order of work with a short run time (Section 4).
+- It encodes and decodes the saved state, and counts for the status.
+- It catches panics at every exported function (Section 3.8).
+
+### 2.2. Swift adapter (package `CourierMobile`)
+
+The adapter executes actions and reports events. It contains no protocol
+logic. Its parts:
+
+| Part | API of the platform | Task |
+|------|---------------------|------|
+| Queue | one serial `DispatchQueue` | Every call into the core comes from this queue |
+| Radio | CoreBluetooth: `CBCentralManager`, `CBPeripheral` | Scan by plan, connect, discover the service and the characteristic, enable notifications, write without response, report frames |
+| Transport | Network.framework: `NWConnection` with TLS | One HTTP exchange per action (Section 6.2). Not `URLSession`: Section 6.2 gives the reason |
+| Store | `FileManager`, `Data.write` | One file, written atomically, protected, excluded from backups (Section 7.2) |
+| Sensors | `NWPathMonitor`, `UIDevice` battery, `ProcessInfo` low power mode, `UIApplication` state | Build `Environment` and report changes |
+| Timer | one `DispatchSourceTimer` | Calls `Tick` at `wake_at_mono_ms` |
+| Clock | `mach_continuous_time`, `Date` | A monotonic time that counts during sleep, and the wall clock |
+
+### 2.3. Kotlin adapter (module `courier-mobile`)
+
+| Part | API of the platform | Task |
+|------|---------------------|------|
+| Queue | one `HandlerThread` | Every call into the core comes from this thread |
+| Radio | `BluetoothLeScanner`, `BluetoothGatt` | As on iOS. Requests the ATT MTU. Writes one frame at a time and waits for `onCharacteristicWrite` |
+| Transport | OkHttp with an own `Dns` | One HTTP exchange per action (Section 6.2). Not `HttpURLConnection`: it has no hook for the address filter |
+| Store | `Context.noBackupFilesDir`, `AtomicFile` | One file, not in backups |
+| Sensors | `ConnectivityManager.NetworkCallback`, `BatteryManager`, `PowerManager`, `ProcessLifecycleOwner` or an activity callback | Build `Environment` and report changes |
+| Timer | `Handler.postDelayed` on the queue | Calls `Tick` at `wake_at_mono_ms` |
+| Clock | `SystemClock.elapsedRealtime()`, `System.currentTimeMillis()` | As on iOS |
+
+Lowest versions: iOS 16 and Android 10 (API 29). Android 10 is the first
+release with TLS 1.3 enabled by default [N]. The Kotlin bindings of UniFFI
+need the library JNA at run time.
+
+### 2.4. Handles
+
+CoreBluetooth gives an identifier (a UUID) and no Bluetooth address.
+Android gives an address. The interface uses a string `peer` for both: the
+UUID string on iOS, the address string on Android. The adapter uses it as
+the key of its table of platform objects.
+
+The core maps each `peer` to a `BleAddr` with a counter. `BleAddr` is only a
+handle in `courier-gateway`. The core keeps at most 512 mappings and removes
+the least recently used one that has no connection. A phone holds one
+connection per peer, so the core also chooses the `ConnId`. The adapters
+never see `BleAddr` or `ConnId`.
+
+The adapter keeps a platform object (`CBPeripheral`, `BluetoothDevice`) only
+from the discovery to the return of `handle`. If the returned actions
+contain no `Connect` for this peer, the adapter drops the object. The table
+of the adapter therefore holds only peers with a connection or an attempt.
+
+## 3. Interface of the Rust core
+
+The crate uses UniFFI 0.33.0 with procedural macros, without a UDL file.
+The interface has no callbacks from Rust to the platform. Every exported
+function takes values and returns values. This removes re-entrance and
+lifetime questions at the border.
+
+All types below derive `Clone`, `Debug` and `PartialEq` in addition to the
+UniFFI derive.
+
+### 3.1. Object and functions
+
+```rust
+uniffi::setup_scaffolding!();
+
+#[derive(uniffi::Object)]
+pub struct GatewayCore { /* Mutex<Inner> */ }
+
+#[uniffi::export]
+impl GatewayCore {
+    /// Creates the core. `saved` is the content of the state file, if one exists. A state
+    /// that does not parse counts as no state. Without a state the limits are the defaults:
+    /// the gateway is off.
+    #[uniffi::constructor]
+    pub fn new(options: Options, saved: Option<Vec<u8>>, now: Clock) -> Arc<Self>;
+
+    /// Handles one event and returns the work for the adapter.
+    pub fn handle(&self, now: Clock, event: Event) -> Step;
+
+    /// Replaces the limits of the user. The core stores them in the saved state.
+    pub fn set_limits(&self, now: Clock, limits: Limits) -> Step;
+
+    pub fn limits(&self) -> Limits;
+
+    /// Status and counters for a user interface.
+    pub fn status(&self, now: Clock) -> Status;
+
+    /// Deletes stored messages, names and counters. The limits stay.
+    pub fn erase(&self, now: Clock) -> Step;
+}
+
+/// The limits of a new installation: everything off.
+#[uniffi::export]
+pub fn default_limits() -> Limits;
+
+/// Address filter of spec 6.1, step 2. `resolved` and the result are IP address literals.
+/// `own_prefixes` has the form "address/length" for every address of an own interface.
+/// The result has at most 8 addresses. An empty result means: do not connect.
+#[uniffi::export]
+pub fn allowed_addresses(
+    resolved: Vec<String>,
+    own_prefixes: Vec<String>,
+    allow_private: bool,
+) -> Vec<String>;
+
+/// The bytes of `request` as an HTTP/1.1 request with `Connection: close`.
+#[uniffi::export]
+pub fn http1_encode(request: HttpRequest) -> Vec<u8>;
+
+/// Parses the bytes that a connection delivered. `closed` is true when the peer closed the
+/// connection. `max_body` is `HttpRequest::max_response_bytes`.
+#[uniffi::export]
+pub fn http1_decode(received: Vec<u8>, closed: bool, max_body: u32) -> Http1Decoded;
+```
+
+The last two functions serve the transport of the Swift adapter
+(Section 6.2). The Kotlin adapter does not use them.
+
+### 3.2. Time
+
+```rust
+#[derive(uniffi::Record)]
+pub struct Clock {
+    /// Milliseconds on a monotonic clock that also counts while the phone sleeps.
+    pub mono_ms: u64,
+    /// Seconds since 1970-01-01 UTC. The core uses it only for the age of the saved state,
+    /// for the day of the data counter and for the times in the status.
+    pub unix_s: u64,
+}
+```
+
+The adapter reads both clocks immediately before each call. The core never
+reads a clock. A `mono_ms` below the value of an earlier call counts as the
+earlier value.
+
+### 3.3. Options of the app developer
+
+```rust
+#[derive(uniffi::Record)]
+pub struct Options {
+    pub platform: Platform,
+    /// Discovery format (Section 5).
+    pub discovery: DiscoveryFormat,
+    /// Switches the address filter off for a private deployment (spec 6.1). Default false.
+    pub allow_private_addresses: bool,
+}
+
+#[derive(uniffi::Enum)]
+pub enum Platform { Ios, Android }
+
+#[derive(uniffi::Enum)]
+pub enum DiscoveryFormat {
+    /// Interim profile of spec 4.1. Not for products. Foreground only on iOS.
+    ProfileL,
+}
+```
+
+### 3.4. Limits of the user
+
+```rust
+#[derive(uniffi::Record)]
+pub struct Limits {
+    /// The gateway works. Default false.
+    pub enabled: bool,
+    /// The gateway also works while the app is in the background. Default false.
+    /// It has an effect only with a discovery format that supports it (Section 5).
+    pub background: bool,
+    /// The gateway may use a metered network. Default false.
+    pub metered: bool,
+    /// Largest number of KiB per day on metered networks. Default 1024.
+    pub metered_kib_per_day: u32,
+    /// The gateway works only while the phone charges. Default false.
+    pub only_while_charging: bool,
+    /// The gateway pauses below this charge while the phone does not charge. Default 20.
+    pub min_battery_percent: u8,
+    /// Largest number of Bluetooth connections per hour. Default 60.
+    pub sessions_per_hour: u16,
+    /// Position in sightings (spec 6.3). Default `Off`.
+    pub location: LocationUse,
+    /// Size of the message cache in KiB. Default 1024. The core uses a value from 64 to 4096.
+    pub cache_kib: u32,
+}
+
+#[derive(uniffi::Enum)]
+pub enum LocationUse {
+    Off,
+    /// Rounded to 1e-2 degrees, about 1 km (spec 6.3).
+    Coarse,
+    Exact,
+}
+```
+
+The gateway pauses while the power saving mode of the phone is on. This is
+a fixed rule and no limit.
+
+The core stores the limits in the saved state. An app that loses the file
+gets the defaults. A lost or damaged file therefore switches the gateway
+off, never on.
+
+A change of the limits builds the state machine again: the core takes a
+`Snapshot`, creates a `Gateway` with the new `Config` and restores the
+snapshot. This is the same path as a start of the app. It ends open
+sessions and drops positions that the machine held for sightings.
+
+### 3.5. Events
+
+```rust
+#[derive(uniffi::Enum)]
+pub enum Event {
+    /// The time `Step::wake_at_mono_ms` came, or the process continues after a suspension.
+    Tick,
+    /// State of the phone. The adapter sends it once after `new` and after every change.
+    Environment { env: Environment },
+    /// The scanner reported a peripheral that passed the filter of the scan plan.
+    Discovered {
+        peer: String,
+        /// Service UUIDs of the advertisement, lower case, 128-bit form.
+        service_uuids: Vec<String>,
+        service_data: Vec<ServiceData>,
+        rssi: Option<i16>,
+        /// `None` if the platform does not tell.
+        connectable: Option<bool>,
+    },
+    /// A connection requested by `Action::Connect` is ready: notifications are enabled.
+    /// iOS: `att_mtu` is `maximumWriteValueLength(for: .withoutResponse) + 3`.
+    /// Android: the value of `onMtuChanged`, or 23 if the request failed.
+    Connected { peer: String, att_mtu: u16 },
+    /// A connection attempt failed at any step before `Connected`.
+    ConnectFailed { peer: String },
+    MtuChanged { peer: String, att_mtu: u16 },
+    /// The device sent one notification.
+    Frame { peer: String, data: Vec<u8> },
+    /// The write queue of this connection is empty.
+    WritesDone { peer: String },
+    Disconnected { peer: String },
+    /// Result of `Action::Http`.
+    Http { id: u64, result: HttpResult },
+    /// Position from the app, or `None` if no position is available.
+    Position { position: Option<Position> },
+}
+
+#[derive(uniffi::Record)]
+pub struct ServiceData { pub uuid: String, pub data: Vec<u8> }
+
+#[derive(uniffi::Record)]
+pub struct Position {
+    /// Degrees, WGS 84.
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy_m: Option<u32>,
+}
+
+#[derive(uniffi::Record)]
+pub struct Environment {
+    pub bluetooth: Bluetooth,
+    pub network: Network,
+    pub battery_percent: Option<u8>,
+    pub charging: bool,
+    pub power_saver: bool,
+    pub app: AppState,
+    /// Time until the system can suspend the process, if the system told it.
+    /// `None` in the foreground.
+    pub run_time_left_ms: Option<u32>,
+}
+
+#[derive(uniffi::Enum)]
+pub enum Bluetooth { Ready, Off, Denied, Unsupported }
+
+#[derive(uniffi::Enum)]
+pub enum Network {
+    Offline,
+    Unmetered,
+    /// Mobile data, a personal hotspot, or a network on which the user asked the system to
+    /// save data (Low Data Mode, Data Saver).
+    Metered,
+}
+
+#[derive(uniffi::Enum)]
+pub enum AppState { Foreground, Background }
+
+#[derive(uniffi::Enum)]
+pub enum HttpResult {
+    Response {
+        status: u16,
+        content_type: Option<String>,
+        retry_after: Option<String>,
+        content_range: Option<String>,
+        body: Vec<u8>,
+    },
+    /// Resolution, address filter, TLS or certificate check failed. No request was sent.
+    NoConnection,
+    /// The phone has no route to the Internet.
+    Offline,
+    /// The exchange failed after the request was sent, the body is above
+    /// `max_response_bytes`, or the time limit ended.
+    Failed,
+}
+```
+
+`Discovered` carries what both platforms give: a list of UUIDs and service
+data per UUID. It carries no raw advertisement, because CoreBluetooth has
+none. The meaning of the fields is in the core (Section 5).
+
+### 3.6. Step and actions
+
+```rust
+#[derive(uniffi::Record)]
+pub struct Step {
+    /// The adapter executes them in this order.
+    pub actions: Vec<Action>,
+    /// The adapter calls `Event::Tick` at this time. It replaces the value of the step before.
+    /// `None` means no timer.
+    pub wake_at_mono_ms: Option<u64>,
+    /// `status()` gives a new result.
+    pub status_changed: bool,
+    /// The core has no open work. The adapter can end a background task of the system.
+    pub idle: bool,
+}
+
+#[derive(uniffi::Enum)]
+pub enum Action {
+    /// Starts or replaces the scan. `None` stops the scan.
+    Scan { plan: Option<ScanPlan> },
+    /// Connects, finds the service and the characteristic, enables notifications.
+    Connect { peer: String, service_uuid: String, characteristic_uuid: String },
+    /// Sends one frame with Write Without Response.
+    Write { peer: String, frame: Vec<u8> },
+    /// Ends the connection or the attempt.
+    Disconnect { peer: String },
+    /// Runs one HTTP exchange with the rules of Section 6.
+    Http { id: u64, request: HttpRequest },
+    /// Writes the state file. An empty `state` deletes it.
+    Save { state: Vec<u8> },
+}
+
+#[derive(uniffi::Record)]
+pub struct ScanPlan {
+    /// UUIDs for the filter of the system in the list of service UUIDs.
+    pub service_uuids: Vec<String>,
+    /// UUIDs of service data. Android: a second filter of the system. iOS: the adapter
+    /// forwards a discovery only if it has service data for one of them.
+    pub service_data_uuids: Vec<String>,
+    /// The adapter reports every advertisement, not only the first one of a peripheral.
+    pub duplicates: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct HttpRequest {
+    /// Server name. The name for resolution, SNI, certificate check and the `Host` header.
+    pub host: String,
+    pub method: HttpMethod,
+    pub path: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    pub max_response_bytes: u32,
+    pub timeout_ms: u32,
+}
+
+#[derive(uniffi::Enum)]
+pub enum HttpMethod { Get, Post }
+
+#[derive(uniffi::Record)]
+pub struct Header { pub name: String, pub value: String }
+
+#[derive(uniffi::Enum)]
+pub enum Http1Decoded {
+    /// The response is not complete.
+    More,
+    Done { result: HttpResult },
+}
+```
+
+Timers: the core has one deadline. It is the earliest of
+`Gateway::next_deadline`, the end of a connection attempt, the next save,
+and 2 s before the end of the run time. The adapter holds one timer.
+
+The core ends a connection attempt after 10 s with `Action::Disconnect` and
+reports `ConnectFailed` to the state machine. CoreBluetooth has no time
+limit for a connection attempt [N].
+
+### 3.7. Status and counters
+
+```rust
+#[derive(uniffi::Record)]
+pub struct Status {
+    pub state: RunState,
+    pub pause: Option<PauseReason>,
+    /// The gateway sends to servers now. False: it keeps messages for later.
+    pub forwarding: bool,
+    pub scanning: bool,
+    pub open_sessions: u32,
+    pub stored_uplinks: u32,
+    pub stored_downlinks: u32,
+    pub stored_bytes: u32,
+    /// Server names with a valid consent check.
+    pub servers: u32,
+    /// Estimate of the bytes on metered networks since 00:00 UTC.
+    pub metered_bytes_today: u64,
+    pub totals: Totals,
+}
+
+#[derive(uniffi::Enum)]
+pub enum RunState {
+    /// The user did not enable the gateway.
+    Off,
+    Running,
+    /// A limit or the phone stops the gateway. `Status::pause` gives the reason.
+    Paused,
+    /// The core stopped after an internal error (Section 3.8).
+    Fault,
+}
+
+#[derive(uniffi::Enum)]
+pub enum PauseReason {
+    BluetoothOff,
+    BluetoothDenied,
+    BluetoothUnsupported,
+    Battery,
+    NotCharging,
+    PowerSaver,
+    /// The app is in the background, and the limits or the discovery format do not allow it.
+    Background,
+    SessionLimit,
+}
+
+/// Counters since `since_unix_s`. They are part of the saved state.
+#[derive(uniffi::Record)]
+pub struct Totals {
+    pub since_unix_s: u64,
+    pub sessions: u64,
+    /// Uplinks in sync requests that a server answered with status 200.
+    pub uplinks_forwarded: u64,
+    /// Downlinks in sync responses.
+    pub downlinks_received: u64,
+    pub requests: u64,
+    pub failed_requests: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub last_sync_unix_s: Option<u64>,
+}
+```
+
+The status contains no EID, no hint, no server name and no peer
+identifier. An app cannot use it to track devices.
+
+The core takes the counters from the events and actions that pass through
+it. It takes the cache numbers from `Gateway::snapshot` when `status` is
+called. `courier-gateway` needs no change for this.
+
+### 3.8. Errors and panics
+
+No exported function returns an error. Wrong input from the platform, for
+example an unknown `peer` or an `id` without a request, has no effect.
+
+UniFFI catches a panic at the border and reports it as an internal error.
+In a function that does not throw, the generated Swift and Kotlin code then
+stops the process. This was checked in the code that UniFFI 0.33.0
+generates. The core therefore wraps the body of every exported function in
+`std::panic::catch_unwind`. After a panic the core does this:
+
+1. It drops the state machine.
+2. It returns `Scan { plan: None }` and a `Disconnect` for every peer.
+3. It reports `RunState::Fault` and ignores later events.
+
+The state file keeps the content of the last `Save`. The next start of the
+app reads it. All profiles of the workspace keep `panic = "unwind"`.
+
+### 3.9. Persistence
+
+The saved state is one byte string. The core writes it in CBOR with a
+format version. It contains:
+
+- the limits of the user,
+- the `Snapshot` of `courier-gateway`: names with a passed consent check,
+  uplinks, downlinks,
+- the hold-down list: EIDs with the end time of the last session, for the
+  rest of the 60 s of spec 4.6,
+- the totals and the data counter of the day,
+- `unix_s` of the save.
+
+The core returns `Action::Save` in these cases: after `set_limits` and
+`erase`, at most 10 s after the cache content changed, and when the run time
+ends (Section 4). The adapter writes the file before it handles the next
+event.
+
+At a start the core computes `off_for` from `unix_s` of the save and the
+present `unix_s`. If the present value is lower, the wall clock moved back
+and the age is not known. The core then uses 24 h, which drops all messages
+(`Gateway::restore`). The limits and the totals stay.
+
+The hold-down list has a reason. `Snapshot` has no hold-downs, and a
+process that the system started again would connect to a device a second
+time within 60 s. Spec 4.6 forbids that. The core reports an advertisement
+of a held EID to the state machine as not connectable. The sighting is
+still recorded.
+
+### 3.10. Rules for the adapter
+
+1. Call the core only from the one queue. Deliver Bluetooth callbacks,
+   transport results, the timer and the sensors to this queue.
+2. Execute all actions of a step before the next call of `handle`.
+3. One notification is one `Frame`. Do not join and do not split.
+4. Keep a queue of writes per connection. Send `WritesDone` each time it
+   becomes empty.
+5. Report `ConnectFailed` for every failure before `Connected`, and cancel
+   the attempt of the platform.
+6. Send no credentials, no cookies and no identifier in an HTTP exchange.
+   Add no header to the request of the core.
+7. Write nothing about peers, EIDs or server names to the log of the system
+   in a release build.
+
+### 3.11. Dependencies of the core
+
+| Crate | Reason |
+|-------|--------|
+| `courier-gateway`, `courier-core` | The protocol. Path dependency on the Courier repository |
+| `uniffi` 0.33.0 | Bindings for Swift and Kotlin from one definition |
+| `minicbor` | Saved state. It is already in the tree through `courier-core` |
+| `httparse` | Parser for HTTP/1.1 responses for the iOS transport. No dependencies |
+
+The random number generator of the state machine needs no cryptographic
+quality (it selects among waiting names). The core uses a small generator
+with a seed from `std::collections::hash_map::RandomState`. This needs no
+crate.
+
+The command line tool of UniFFI is a second crate in the workspace
+(`uniffi-bindgen`, feature `cli`). The library does not depend on it.
+
+Facts from a test build on 2026-12-25 (macOS, rustc 1.100.1):
+
+- A crate with proc-macro exports of UniFFI 0.33.0 compiles with
+  `unsafe_code = "forbid"` in `[lints.rust]`. The lint is active: an own
+  `unsafe` block in the same crate is an error. The core can therefore use
+  the lints of the Courier repository without an exception.
+- The generated Swift file passes `swiftc -swift-version 6 -typecheck`
+  (Swift 6.4.2). Records and enums are `Sendable`.
+- The generated Kotlin file imports `com.sun.jna`. It was not compiled: no
+  Kotlin compiler is installed.
+- `uniffi` without `cli` brings about 58 crates into the tree, most of them
+  for the build. `courier-gateway` has 5.
+
+### 3.12. Changes in the Courier repository
+
+Version 1 needs no change in `courier-gateway`. The branch `mobile-hooks`
+stays equal to `main`.
+
+Candidates for later, each small:
+
+| Change | Reason |
+|--------|--------|
+| An event for a discovery without payload | R-16 proposes that a gateway reads the entries from `info` when the advertisement has no payload. This needs a decision in the specification first |
+| Hold-downs in `Snapshot` | Removes the list of Section 3.9 |
+| The HTTP mapping of `courier-net` as a function without `reqwest` | The core repeats about 60 lines: paths, status codes, size limits |
+
+## 4. Foreground, background, relaunch, short run time
+
+### 4.1. What the platforms allow
+
+iOS:
+
+| Fact | Mark |
+|------|------|
+| A scan in the background needs the mode `bluetooth-central` and a list of service UUIDs | [O] |
+| In the background the option for duplicates is ignored, and several discoveries of a peripheral become one event | [O] |
+| If all scanning apps are in the background, the scan interval grows | [O] |
+| An app that the system woke has about 10 s | [O] |
+| The system preserves scans, connections and subscriptions of a central manager with a restore identifier, and starts the app again for an event | [O] |
+| No relaunch after a force quit by the user, and none after Bluetooth was switched off and on | [O] |
+| After a restart of the phone a relaunch happens only after the first unlock | [O] |
+| In the background, or with the screen off, iOS can scan passively: it sends no scan request and ignores scan responses | [R] |
+| A service UUID that is only in the scan response is not found in the background | [R] |
+| Service data of the advertisement is delivered in the background | [N] |
+| A new discovery event arrives after the address and the payload of a device changed | [N] |
+| Background scans stop on some phone models of 2025 with iOS 26 | [R] |
+| The iOS simulator has no Bluetooth | [N], long-standing behaviour |
+
+Android:
+
+| Fact | Mark |
+|------|------|
+| Scanning and connecting have no limit of their own in the background, but the process must be alive | [O] |
+| A scan with a `PendingIntent` starts the process when a device matches the filter | [O] |
+| A scan without a filter stops while the screen is off | [O] |
+| A foreground service of the type `connectedDevice` keeps the process alive. It can start only while the app is visible, with exceptions (Android 12 and later) | [O] |
+| An app can start at most 5 scans in 30 s | [R] |
+| A scan that runs longer than 30 min becomes an opportunistic scan | [R] |
+| Some vendors deliver results of a filtered scan with the screen off only every few minutes | [R] |
+| A filter on service data with a 128-bit UUID works in the controller | [N] |
+
+### 4.2. Modes of the core
+
+The core has one rule set. The state of the app changes two inputs: the
+scan plan and the run time.
+
+| State | Scan | Connections | Requests to servers |
+|-------|------|-------------|---------------------|
+| Foreground | Plan for the foreground, with duplicates | By spec 4.6 and `sessions_per_hour` | Yes, if the network limit allows |
+| Background, `Limits.background` false | None | Open sessions end. No new ones | Stored uplinks only, until the run time ends |
+| Background, allowed, format has a background plan | Plan for the background | As below | As below |
+| Background, allowed, format has no background plan | None. `PauseReason::Background` | None | Stored uplinks only |
+
+With `DiscoveryFormat::ProfileL` on iOS the last row applies. On Android
+the format has a background plan (a filter on service data), and the app
+must keep the process alive with its own foreground service. That path is
+not tested.
+
+### 4.3. Work with a budget of seconds
+
+`Environment::run_time_left_ms` gives the budget. The adapter sets it when
+the system wakes the app in the background, and updates it when the system
+tells a new value. The iOS adapter starts a background task of the system
+at each wake-up and ends it when `Step::idle` is true.
+
+The core computes `suspend_at = now + run_time_left_ms`. Order of work:
+
+1. Messages that a device already gave to the gateway come first. The
+   state machine sends ACK for an uplink when the uplink is in the cache.
+   The core returns `Save` in the same step as this ACK while a budget
+   exists. A message with an ACK is then on disk before anything else
+   happens.
+2. Open sessions continue. A session needs no decision of the core.
+3. Stored uplinks go to their servers, if the network limit allows.
+4. A new connection starts only if more than 6 s are left. The core
+   reports an advertisement as not connectable otherwise. The sighting is
+   still recorded.
+5. An HTTP exchange starts only if more than 3 s are left. Its time limit
+   is the rest of the budget minus 1 s, at most 30 s.
+6. At `suspend_at - 2 s` the core returns `Disconnect` for every open
+   session and a final `Save`. A device with an open connection would wait
+   for its timeout of 5 s otherwise.
+7. Messages that were not sent stay in the cache. They go out at the next
+   wake-up, at the next start of the app, or in `deliverStored`.
+
+The values 6 s, 3 s and 2 s are first values. Section 9.5 lists the
+measurements that set them.
+
+After a suspension the next call has a later `mono_ms`. The state machine
+handles the passed time in one step: timeouts end, entries expire. The
+adapter sends `Tick` as the first event after each wake-up.
+
+### 4.4. Relaunch by the system (iOS)
+
+The process is new. The state machine has no sessions. Order of work:
+
+1. The app creates `CourierGateway` in its start code and calls `resume()`.
+2. The adapter reads the state file and creates the core.
+3. If the limits have `enabled` and `background`, the adapter creates the
+   `CBCentralManager` with the fixed restore identifier.
+4. `willRestoreState` gives the peripherals that the system kept. The
+   adapter cancels each connection. A session cannot continue, because the
+   frames before the relaunch are lost. The device offers its uplinks
+   again in the next session (spec 4.5).
+5. The adapter sends `Environment` with `app: Background` and the run time.
+6. When Bluetooth is ready, the core returns `Scan` with the present plan.
+   The adapter replaces the restored scan with it.
+7. The discovery that caused the relaunch arrives as `Discovered`.
+
+The system does not relaunch the app after a force quit [O]. The gateway
+then stays off until the user opens the app. The library cannot change
+this and does not try to.
+
+### 4.5. Android
+
+Version 1 of the Kotlin module works while the process is alive. It starts
+no service. An app that wants a gateway with the screen off hosts
+`CourierGateway` in its own foreground service of the type
+`connectedDevice` and shows the notification that Android requires. The
+scan with a `PendingIntent` is not part of version 1.
+
+## 5. Replaceable discovery (R-16)
+
+The format of the advertisement is the open point. Three things depend on
+it: the filter of the scan, the meaning of a discovery, and the UUIDs of
+the GATT service. All three are in the core, behind one trait. The
+interface of Section 3 does not name a profile.
+
+```rust
+/// One discovery format. Internal to the core.
+pub(crate) trait Discovery {
+    /// The scan for this platform and app state. `None`: the format cannot scan there.
+    fn plan(&self, platform: Platform, app: AppState) -> Option<ScanPlan>;
+
+    /// The meaning of one discovery.
+    fn read(&self, seen: &Seen<'_>) -> Reading;
+
+    /// Service and characteristic for `Action::Connect`.
+    fn gatt(&self, profile: Profile) -> (String, String);
+}
+
+pub(crate) struct Seen<'a> {
+    pub service_uuids: &'a [String],
+    pub service_data: &'a [ServiceData],
+}
+
+pub(crate) enum Reading {
+    /// Not a Courier device.
+    Foreign,
+    /// Profile and payload of spec 4.1. The core gives it to the state machine as
+    /// advertising data in the encoding of `courier_core::adv`.
+    Payload(Profile, AdvPayload),
+    /// A Courier device without a payload. `data_ready` comes from the UUID, if the
+    /// format has one UUID per state.
+    Bare { data_ready: Option<bool> },
+}
+```
+
+What the adapters know: a scan plan is two lists of UUIDs and one flag. A
+discovery is a list of UUIDs and service data. `Connect` names the service
+and the characteristic. No adapter has a UUID constant of Courier.
+
+Formats:
+
+| Format | State | iOS foreground | iOS background | Android |
+|--------|-------|----------------|----------------|---------|
+| `ProfileL` | Version 1 | Scan without a system filter. The adapter filters by the UUID of the service data | No plan | System filter on service data [N] |
+| Profile S | Not on air: the 16-bit UUID is not assigned (spec 10). The core does not offer it | | | |
+| Format of R-16 | Not decided | | | |
+
+`ProfileL` on iOS in the foreground scans all peripherals, because
+Profile L has no list of service UUIDs. The adapter drops every discovery
+without service data of a UUID in the plan before it calls the core.
+
+What a new format needs:
+
+1. An implementation of `Discovery` and a new value of `DiscoveryFormat`.
+2. If the format has discoveries without a payload: `Reading::Bare` needs
+   an event in `courier-gateway` that connects without an EID and reads the
+   entries from `info`. This is a change of the protocol rules of spec 4.6
+   and needs a decision there first. Version 1 ignores `Reading::Bare`.
+3. No change in `Event`, `Action`, `ScanPlan` or in an adapter.
+
+The merge of discoveries in the background [O] has one more effect. The
+core cannot expect a new `Discovered` when a device sets `DATA_READY`
+later. A format for the background must make this change visible to iOS as
+a new discovery. R-16 proposes a second UUID for this. Whether iOS then
+reports a new event is not verified.
+
+## 6. Networking
+
+### 6.1. Rules of the specification on a phone
+
+| Rule (spec 6, 6.1) | Realization |
+|--------------------|-------------|
+| HTTP over TLS 1.3, port 443 | The transport refuses a lower TLS version |
+| Resolve, discard addresses that are not globally reachable or in an own prefix, connect to a checked address without a second resolution | The adapter resolves. `allowed_addresses` of the core filters. The transport connects to the IP address and sets the name for SNI and the certificate check |
+| Certificate chain against the trust store of the platform, name per RFC 9525 | Trust evaluation of the platform with the server name |
+| No credentials, cookies, client certificate or identifier | The transport has no cookie store, no cache and no credential store |
+| No redirects | A status 3xx is a response. The core maps it to a failure |
+| No sync as TLS early data | The transport does not enable early data |
+| Limits for new names, cache times of the consent check | In `courier-gateway`, unchanged |
+
+A TLS session ticket lets a server recognize a client across networks. It
+is an identifier of the gateway. The transports do not resume TLS sessions
+across a change of the network. On iOS the transport switches session
+tickets and resumption off. On Android the adapter drops the connection
+pool and the session cache of the client when the network changes. The API
+calls for both are not verified.
+
+The own prefixes come from the interfaces of the phone: `getifaddrs` on
+iOS, `LinkProperties` of all networks on Android. If the list cannot be
+read, the result is `NoConnection`.
+
+A mobile network with IPv6 only gives synthesized addresses (NAT64) for
+servers with IPv4 only. The address filter of `courier-gateway` checks the
+embedded IPv4 address of the well-known prefix. This path is not tested on
+a mobile network.
+
+### 6.2. Transport per platform
+
+The interface is one HTTP exchange: `Action::Http` in, `Event::Http` out.
+The adapters choose the client.
+
+Android uses OkHttp. Its `Dns` hook returns only the addresses that passed
+`allowed_addresses`, and OkHttp connects to these addresses without a
+second resolution. The client has `followRedirects(false)`,
+`followSslRedirects(false)`, no cookie jar, no cache, no proxy, and a
+connection specification with TLS 1.3 only. OkHttp gives HTTP/2 and the
+reuse of connections. `HttpURLConnection` and `HttpEngine` have no hook
+for the resolution.
+
+iOS uses `NWConnection` of Network.framework and not `URLSession`. The
+reasons:
+
+- `URLSession` has no hook for the resolution. It resolves the name
+  itself, after any check of the adapter. Step 2 of spec 6.1 ("without a
+  second resolution") cannot be met.
+- A background session of `URLSession` follows redirects without a call
+  of the delegate [O]. Spec 6 forbids that. Background sessions are
+  therefore not usable for Courier.
+
+The iOS transport does this for one exchange:
+
+1. Resolve the name with `getaddrinfo` on a utility queue.
+2. Filter with `allowed_addresses`.
+3. Open an `NWConnection` to the first address, port 443, with TLS
+   options: lowest version TLS 1.3, server name for SNI, no session
+   tickets, and a verify block that evaluates the trust with the SSL
+   policy for the server name.
+4. Send the bytes of `http1_encode`.
+5. Give all received bytes to `http1_decode` until it returns `Done`.
+6. Close the connection.
+
+The HTTP/1.1 code is in the core, once, with tests. Spec 6 requires
+HTTP/1.1 from every server. The cost of this choice: iOS opens one
+connection per exchange in version 1, with no reuse and no HTTP/2.
+
+Step 3 is the first thing that package B verifies: SNI with an IP
+endpoint, and a failed check for a wrong name. If Network.framework cannot
+do it, the fallback is `URLSession` with an ephemeral configuration, a
+check of the resolved addresses before the request, and a check of
+`remoteAddress` in the task metrics after it. That fallback does not meet
+"without a second resolution" and would be a documented deviation. The
+interface of the core is the same for both.
+
+### 6.3. Mapping in the core
+
+| `NetRequest` | Request |
+|--------------|---------|
+| `Consent` | `GET /.well-known/courier`, `Accept: application/cbor`, at most 4096 bytes back |
+| `Sync` | `POST /.well-known/courier/sync`, CBOR body, at most 256 KiB back |
+| `BlobMap`, `BlobData` | Not in version 1 (Section 9.4) |
+
+| `HttpResult` | `NetResult` |
+|--------------|-------------|
+| 200 with `application/cbor` and a body that decodes | `Ok` |
+| 3xx on the consent resource | `NetError::Connect` |
+| 400 | `Rejected` |
+| 413 | `TooLarge` |
+| 429, 503 | `Overloaded`, with `Retry-After` in seconds if it has that form |
+| `NoConnection` | `Connect` |
+| `Offline` | `Offline` |
+| Everything else | `Failed` |
+
+This is the mapping of `courier-net/src/client.rs`.
+
+### 6.4. Metered networks
+
+The adapter reports `Network::Metered` for mobile data, for a personal
+hotspot, and for a network on which the user asked the system to save data.
+iOS gives this as `isExpensive` and `isConstrained` of the path [N].
+Android gives it as the missing capability `NOT_METERED` and as the state
+of Data Saver [N].
+
+On a metered network the core does this:
+
+- With `Limits.metered` false it tells the state machine that the gateway
+  is offline. The gateway still takes messages and keeps them.
+- With `Limits.metered` true it counts the bytes of each exchange: request
+  and response as HTTP/1.1 bytes, plus 6 KiB for each new connection. At
+  `metered_kib_per_day` it tells the state machine that the gateway is
+  offline until 00:00 UTC.
+
+The counter is an estimate. The core does not see the bytes of TLS, DNS
+and TCP. A sync with one uplink is about 1.5 KiB of HTTP data plus the
+connection.
+
+### 6.5. Offline carry
+
+A gateway without a usable network is an offline gateway of spec 6.5. It
+ends sessions at once, stores uplinks up to 24 h and sends them when it is
+online again. The state machine does this already. The core adds the saved
+state, so the messages survive the end of the process.
+
+Limits of version 1:
+
+- No system event wakes a suspended app when the network comes back. On
+  iOS the stored messages go out at the next Bluetooth wake-up or when the
+  user opens the app.
+- `deliverStored(within:)` lets the app send stored messages from its own
+  background task (`BGAppRefreshTask` on iOS, a WorkManager job with a
+  network constraint on Android). The library registers no task itself.
+- The gateway does not ask for downlinks to carry before it goes offline
+  (`Event::PrepareOffline`). A phone does not know in advance that its
+  network ends.
+
+A lost uplink is not lost for the device. The device offers an uplink
+again until it verified a response (spec 4.5).
+
+## 7. Privacy and security
+
+### 7.1. What a gateway learns
+
+A gateway holds no keys of devices and cannot read or change messages
+(spec 2.2, 8.8). It sees what spec 8.9 lists for a party without a
+context: hints, EIDs that change every 900 s, server names, sizes and
+times of messages, signal strength, and tags of downlinks for at most
+24 h.
+
+What other parties learn about the user of the phone:
+
+- Each server of a device near the phone sees the IP address of the phone
+  and the time. An IP address gives a coarse place and the network
+  operator.
+- Any Bluetooth node can present a server name. The phone then opens one
+  TLS connection to that name for the consent check. A node can therefore
+  make phones near it show their IP address to a host of its choice. The
+  limit is 30 checks for new names per hour (spec 6.1).
+- A network observer sees the server names in DNS and in SNI.
+- With `LocationUse::Coarse` or `Exact`, servers get the position of the
+  phone with sightings. Only servers that the device named in `info` get it
+  (spec 6.2).
+- The gateway sends no identifier of itself. A server can link two
+  requests of one phone by the IP address only.
+
+The app developer must tell the user these points (Section 7.5).
+
+### 7.2. Storage
+
+The cache is on the phone of a person who has no relation to the devices.
+
+| Property | Value |
+|----------|-------|
+| Content | Encrypted messages, EIDs, tags, server names, limits, counters. No keys |
+| Size | `Limits.cache_kib`, default 1 MiB, at most 4 MiB. Shares per server name of spec 6.7 |
+| Lifetime | Uplinks 24 h. Downlinks as the server says, at most 24 h. Names at most 7 days. The core drops older content at each start |
+| iOS place | `Library/Application Support/<bundle>/courier/state`, protection class `completeUntilFirstUserAuthentication`, directory excluded from backups (`isExcludedFromBackup`) |
+| Android place | `noBackupFilesDir/courier/state`. The storage of the app is encrypted by the system |
+| Write | Atomic: a new file, then a rename |
+| Delete | `erase()`, and the removal of the app |
+
+The protection class `complete` is not usable: a gateway in the background
+must read the file while the phone is locked.
+
+The state file is input like any other. The core parses it with limits and
+`Gateway::restore` applies the limits of spec 6.7 again.
+
+### 7.3. Abuse by a hostile device
+
+| Attack | Limit |
+|--------|-------|
+| Fill the cache | Shares per server name (25 %), 16 uplinks per session, 8 per EID (spec 6.7) |
+| Present many server names | 10 unknown hints and 30 new names per hour (spec 4.6, 6.1). Each check costs one TLS connection and shows the IP address |
+| Cause many connections to drain the battery | `sessions_per_hour`, hold-down of 60 s, at most 4 connections at a time |
+| Hold a connection open | The state machine ends a session after 30 s. The core ends an attempt after 10 s |
+| Send frames that are malformed | Parsed in `courier-gateway`, which has tests with random input. A panic ends in `RunState::Fault`, not in a crash of the app |
+| Advertise at a high rate | The table of heard EIDs has 4096 entries. Each discovery is one call into the core. The cost of this path is a measurement of package A |
+| Use the phone to send traffic to a host | The consent check and the address filter (spec 6.1, Section 6.1) |
+
+### 7.4. Abuse by a hostile server
+
+| Attack | Limit |
+|--------|-------|
+| Large responses | 4096 bytes for consent, 256 KiB for sync. On a metered network the counter of the day |
+| Many downlinks to store | The cache shares. A server reaches only its own share |
+| Slow responses | Time limit of 30 s, less with a budget |
+| Redirect to another host | Not followed |
+| Point its name at an address in the network of the phone | Address filter |
+| Recognize the phone | No cookie, no identifier, no TLS session ticket across networks. The IP address stays |
+| Wake devices of another server | Not possible (spec 6.4), in `courier-gateway` |
+
+### 7.5. Consent of the user
+
+The library is off after installation and after a loss of its file. It has
+no user interface. The app must get the consent, and the text must say
+these points in the words of the app:
+
+1. The phone forwards encrypted messages of devices of other people. It
+   cannot read them.
+2. It uses Bluetooth and battery. The app names the limits.
+3. It uses the Internet connection. Mobile data is off unless the user
+   allows it, with a limit per day.
+4. Servers of the devices see the IP address of the phone.
+5. The position is not sent. A second switch allows it, coarse or exact.
+6. The user can switch the gateway off and delete the stored messages at
+   any time.
+
+Rules of the app stores for the background mode and for the permission
+texts were not checked for this design.
+
+Android: with `LocationUse::Off` the app can declare `BLUETOOTH_SCAN` with
+the flag `neverForLocation`. An app that lets the user send positions with
+sightings derives a place from scan results and must not use the flag.
+The two Bluetooth permissions exist from Android 12 (API 31). On API 29
+and 30 a scan needs the location permission [N].
+
+## 8. Test plan without hardware
+
+No test uses a phone, a signing identity or the Bluetooth of the
+development computer.
+
+### 8.1. Test kit
+
+A crate `courier-mobile-testkit` (not published, not part of the library)
+builds a simulated device and a simulated server from the Courier crates:
+
+- `SimDevice`: a `courier_device::Device` with storage in memory, as
+  `courier-demo/src/virtual_device.rs` does it. It gives its
+  advertisement as UUIDs and service data, takes `connect`, `write` and
+  `disconnect`, and returns the frames that it notifies.
+- `SimServer`: a `courier_server::Server`. It answers a request as
+  (method, path, body) with (status, headers, body), with the status codes
+  of spec 6.4. It records the uplinks that it verified.
+- `SimWorld`: executes the actions of a `GatewayCore` on both and moves a
+  simulated clock to `wake_at_mono_ms`. No test sleeps.
+- `TlsServer`: the HTTPS front end of `courier-net` on the loopback
+  interface with a certificate of a test CA (`rcgen`).
+
+The test kit exports the first two and the last one through UniFFI as
+well, so the Swift tests use the same device and server.
+
+The workspace copies the profile entries of the Courier repository for
+`lakers-shared` (`overflow-checks = false`). The Courier repository
+requires this for every workspace that builds this crate.
+
+### 8.2. Tests of the Rust core
+
+Run with `cargo test`. Each line is at least one test.
+
+| Area | Test |
+|------|------|
+| End to end | A device with an uplink is discovered. The server verifies the uplink. The device verifies the response in the same session |
+| Off by default | A new core returns no action for any event. A damaged state gives the default limits |
+| Limits | Each `PauseReason` stops the scan and gives the right status. Metered off: the uplink is stored and sent on an unmetered network. The data counter stops requests at the limit and starts again on the next day |
+| Location | No position in any sync request with `Off`. Rounded values with `Coarse` |
+| Sessions per hour | No `Connect` above the limit. Sightings continue |
+| Budget | With 5 s left there is no `Connect`. With a budget the `Save` is in the step of the ACK. At the end of the budget every session gets `Disconnect` and a `Save` follows |
+| Relaunch | Save, new core, restore: the stored uplink reaches the server. A device with a hold-down gets no `Connect` for the rest of the 60 s. A wall clock that moved back drops the messages and keeps the limits |
+| Handles | 600 peers: the table stays at 512 and a connected peer keeps its mapping. Events for an unknown peer have no effect |
+| Discovery | `ProfileL`: plan per platform and app state, a foreign discovery, a payload with a wrong length. A test format with `Reading::Bare` shows that the trait is sufficient |
+| HTTP mapping | Each row of the tables in Section 6.3. Bodies above the limit |
+| HTTP/1.1 | Content-Length, chunked, end at close, a body above the limit, a status line that is malformed, partial input at every byte position |
+| Address filter | `allowed_addresses` with private, loopback, own prefix and NAT64 addresses, and with text that is no address |
+| Panic | A test hook makes the core panic. The call returns, the status is `Fault`, the scan stops |
+| Random input | Random events and random bytes for the saved state and for `http1_decode`. No panic, the invariants hold |
+| Border | The bindings for Swift and Kotlin are generated in the test run. A change of the exported names fails a comparison with a stored list |
+
+### 8.3. Tests of the Swift package
+
+The adapter has two protocols inside: `Radio` and `Transport`. The
+CoreBluetooth and Network.framework classes implement them. The tests use
+other implementations.
+
+| Test | Radio | Transport | Runs on |
+|------|-------|-----------|---------|
+| End to end through the real queue, timer and store | `SimDevice` | `SimServer` | macOS host with `swift test`, iOS simulator with `xcodebuild test` |
+| Restart: a new `CourierGateway` on the same directory sends the stored uplink | `SimDevice` | `SimServer` | Both |
+| The state file has the protection class and the backup flag | none | none | iOS simulator |
+| `NWConnection` transport against `TlsServer`: success, wrong name, unknown CA, TLS 1.2 only, redirect, body above the limit, address that the filter refuses | none | real | macOS host, iOS simulator |
+| Calls into the core come from one queue | `SimDevice` | `SimServer` | Both. A debug check in the adapter fails the test |
+
+The tests never create a `CBCentralManager`. The class that does is
+compiled for the simulator and is not executed. The CoreBluetooth code is
+therefore the part of the Swift package without any test before a phone
+exists. It is kept small for this reason: it only moves values between
+delegate calls and the queue.
+
+### 8.4. Tests of the Kotlin module
+
+This computer has no Android SDK, no JDK and no Kotlin compiler. Package C
+states what a computer with an SDK must run. The plan:
+
+- JVM unit tests with the core built for the host and loaded through JNA:
+  the same end to end and restart tests as in Swift, with `SimDevice` and
+  `SimServer`.
+- OkHttp transport against `TlsServer` on the JVM.
+- The classes that use `BluetoothLeScanner` and `BluetoothGatt` have no
+  test before a phone exists.
+
+## 9. Work plan
+
+Package A comes first. B and C start when A meets its criteria and work at
+the same time. They share no files.
+
+Repository layout:
+
+```
+Cargo.toml              workspace
+core/                   crate courier-mobile-core
+testkit/                crate courier-mobile-testkit
+bindgen/                crate uniffi-bindgen (command line tool)
+Package.swift           Swift package CourierMobile
+apple/Sources, apple/Tests
+android/                Gradle module courier-mobile
+scripts/                build of the libraries and of the bindings
+docs/
+```
+
+Generated bindings and compiled libraries are build output. They are not
+in Git.
+
+### 9.1. Package A: Rust core and bindings
+
+Content: the crates `core`, `testkit` and `bindgen`, the interface of
+Section 3, the tests of Section 8.2, and scripts that build the static
+library for the iOS and simulator targets and generate the Swift and
+Kotlin files.
+
+Acceptance criteria:
+
+1. `cargo test` passes for the workspace. Every row of Section 8.2 has a
+   test.
+2. `cargo clippy --all-targets -- -D warnings` passes with
+   `unsafe_code = "forbid"` in the core and in the test kit.
+3. `cargo tree -p courier-mobile-core -e normal` shows no crate of the
+   security layer (`courier-security`, `lakers`, `liboscore`).
+4. The core builds for `aarch64-apple-ios`, `aarch64-apple-ios-sim` and
+   the host.
+5. The script generates the Swift and Kotlin bindings. The Swift file
+   passes a type check in Swift 6 mode.
+6. The exported interface equals Section 3, or this document is updated in
+   the same commit.
+7. One measurement: calls of `handle` with `Discovered` per second on the
+   host.
+
+Not tested in A: Android targets (no NDK), the compiled Kotlin file.
+
+### 9.2. Package B: Swift package
+
+Content: `CourierGateway`, the queue, the store, the sensors, the timer,
+the `NWConnection` transport, the CoreBluetooth radio, the tests of
+Section 8.3, and a script that builds an XCFramework from the core.
+
+Acceptance criteria:
+
+1. The first result is the check of Section 6.2, step 3: SNI with an IP
+   endpoint and a failed check for a wrong name. The result is written into
+   this document.
+2. `swift test` passes on the macOS host.
+3. `xcodebuild test` passes on an iOS simulator. The simulator is shut
+   down after the run.
+4. The package builds in Swift 6 mode without warnings about concurrency.
+5. The public interface equals Section 1.4.
+6. No file contains a Courier UUID, a Courier path or CBOR code.
+7. The report says plainly that the CoreBluetooth class did not run.
+
+### 9.3. Package C: Kotlin module
+
+Content: `CourierGateway`, the queue, the store, the sensors, the OkHttp
+transport, the radio with `BluetoothLeScanner` and `BluetoothGatt`, the
+Gradle files, the manifest, and the tests of Section 8.4 as source code.
+
+Acceptance criteria on this computer:
+
+1. The Kotlin bindings are generated from the core of package A.
+2. The sources of the module are complete and follow Sections 1.4, 2.3 and
+   3.10.
+3. No file contains a Courier UUID, a Courier path or CBOR code.
+4. A file `android/TESTING.md` lists the commands for a computer with an
+   SDK, and what each one proves.
+5. The report says plainly: not compiled, not run.
+
+Acceptance criteria on a computer with an Android SDK, later: the module
+compiles, the JVM tests pass, and the core builds for `arm64-v8a` and
+`x86_64`.
+
+### 9.4. Left out of version 1
+
+| Left out | Reason |
+|----------|--------|
+| A gateway in the background on iOS | R-16 is open. The interface is ready (Sections 4, 5) |
+| Profile S | The UUID is not assigned |
+| Blob transfer (spec 7) | Megabytes on a phone of a stranger, a second cache, and consent for metered networks. The gateway answers BLOB-WANT with state 3 |
+| Local claim tool (spec 8.7) | Another product |
+| Ranging profile (spec, Appendix C) | Not implemented in the core crates |
+| Downlinks to carry before the phone goes offline | The phone does not know in advance |
+| Reuse of connections and HTTP/2 on iOS | One exchange per connection is sufficient for the load of a phone |
+| The public suffix list for the limit per domain | The platforms give no API for it. The limit of 30 names per hour stays |
+| A foreground service and a `PendingIntent` scan on Android | Needs a notification and decisions of the app |
+| A registration of background tasks | Needs identifiers in the files of the app. `deliverStored` is the hook |
+| A user interface and texts | The app owns them |
+| A package on a registry (CocoaPods, Maven Central), binary releases | After the first test on a phone |
+
+### 9.5. To be measured on a real phone
+
+Nothing in this list is known. Each point can change a value or a rule in
+this document.
+
+iOS, with the measurement app of the Courier project first:
+
+1. Does the app get a discovery in the background for each candidate
+   format of R-16: service data only, UUID list plus scan response, 16-bit
+   UUID in one packet?
+2. Is service data delivered in the background, or only the UUID?
+3. Does a new discovery arrive after a change of the address, and after a
+   change of the UUID or of the data at the same address?
+4. How long is the delay from the first advertisement to the discovery,
+   with the screen on and off?
+5. How much run time does the app get after a wake-up, with and without a
+   background task of the system?
+6. Does the system relaunch the app after it removed the app from memory,
+   and how long does the relaunch take?
+7. How long do connect, service discovery and the first notification take?
+   The limit of 6 s in Section 4.3 depends on it.
+8. Which ATT MTU do current phones negotiate?
+9. Does the scan in the background work on the phone models of 2025 [R]?
+
+Android:
+
+10. Does a filter on service data with a 128-bit UUID deliver results with
+    the screen off, on phones of at least three vendors?
+11. How long does a foreground service keep the scan alive?
+12. How often does `connectGatt` fail with status 133, and does one retry
+    help?
+
+Both:
+
+13. Energy per hour in the foreground with no device, with one device, and
+    with 20 devices in range.
+14. Bytes per sync on a mobile network as the system counts them, against
+    the estimate of Section 6.4.
+15. Resolution and address filter on a mobile network with IPv6 only.
+16. The whole path with a real device and a real server.
+
+## 10. Sources
+
+Official documentation [O], read on 2026-12-25. The first, second and
+fifth page were read in full. The other three were read as quotations in
+search results:
+
+- Apple, Core Bluetooth Programming Guide, "Core Bluetooth Background
+  Processing for iOS Apps":
+  https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/CoreBluetoothBackgroundProcessingForIOSApps/PerformingTasksWhileYourAppIsInTheBackground.html
+- Apple, Technical Q&A QA1962, "Conditions Under Which Bluetooth State
+  Restoration Will Relaunch An App":
+  https://developer.apple.com/library/archive/qa/qa1962/_index.html
+- Apple, `scanForPeripherals(withServices:options:)`:
+  https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/scanforperipherals(withservices:options:)
+- Apple, `urlSession(_:task:willPerformHTTPRedirection:newRequest:completionHandler:)`:
+  https://developer.apple.com/documentation/foundation/urlsessiontaskdelegate/urlsession(_:task:willperformhttpredirection:newrequest:completionhandler:)
+- Android, "Communicate in the background" (Bluetooth Low Energy):
+  https://developer.android.com/develop/connectivity/bluetooth/ble/background
+- Android, `BluetoothLeScanner`:
+  https://developer.android.com/reference/android/bluetooth/le/BluetoothLeScanner
+
+Reports [R]. The statements were taken from search results. The threads
+were not read in full:
+
+- Apple Developer Forums, answers of an Apple engineer about passive scans
+  in the background: https://developer.apple.com/forums/thread/764031 and
+  https://developer.apple.com/forums/thread/787075
+- Apple Developer Forums, background scans on phone models of 2025:
+  https://developer.apple.com/forums/thread/801723
+- Punch Through, limits of Android scans (5 starts in 30 s, 30 min):
+  https://punchthrough.com/android-ble-scan-errors/
+- Nordic DevZone, scans with the screen off on newer phones:
+  https://devzone.nordicsemi.com/f/nordic-q-a/117280/android-problem-with-ble-scanning-stopped-while-screen-is-off-on-newer-phones
+
+Not verified [N]: every statement with this mark, and all API names of
+Network.framework, OkHttp and the Android SDK in Sections 2 and 6. They
+come from knowledge of the APIs and were not compiled.
