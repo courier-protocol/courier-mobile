@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["core"]
+members = ["core", "testkit", "bindgen"]
+# The test kit builds the device and the server of Courier with their C code. Build it with `-p`
+# or `--workspace`.
+default-members = ["core"]
 
 [workspace.package]
 version = "0.1.0"

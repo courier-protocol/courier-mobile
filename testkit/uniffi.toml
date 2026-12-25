@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "io.github.courier.mobile.testkit"
+
+[bindings.kotlin.external_packages]
+courier_mobile_core = "io.github.courier.mobile.core"

@@ -1,0 +1,33 @@
+[package]
+name = "courier-mobile-testkit"
+description = "Simulated Courier device and server for the tests of courier-mobile. Not part of the library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The library contains the core as well: a test program links only one Rust library.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+courier-mobile-core.workspace = true
+courier-core.workspace = true
+courier-device.workspace = true
+courier-security.workspace = true
+courier-server.workspace = true
+courier-net.workspace = true
+courier-sim.workspace = true
+uniffi.workspace = true
+heapless.workspace = true
+rand_core.workspace = true
+# HTTPS server for the tests of the transports.
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true
