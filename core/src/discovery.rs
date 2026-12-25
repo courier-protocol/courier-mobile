@@ -1,0 +1,143 @@
+//! Discovery format: scan plan, parser of discoveries, GATT UUIDs.
+//!
+//! The format for iOS in the background is not decided (issue R-16). A new format is a new
+//! implementation of [`Discovery`]. The interface to the adapters does not change.
+
+use crate::types::{AppState, DiscoveryFormat, Platform, ScanPlan, ServiceData};
+use courier_core::adv::{self, AdvPayload, Profile};
+use courier_core::consts::{PROFILE_L_UUID128, TRANSFER_CHAR_UUID128};
+
+pub(crate) trait Discovery: Send {
+    /// The scan for this platform and app state. `None`: the format cannot scan there.
+    fn plan(&self, platform: Platform, app: AppState) -> Option<ScanPlan>;
+
+    /// The payload of one discovery. `None`: no Courier device, or not usable.
+    fn read(&self, seen: &Seen<'_>) -> Option<(Profile, AdvPayload)>;
+
+    /// Service and characteristic for `Action::Connect`.
+    fn gatt(&self) -> (String, String);
+}
+
+/// What a platform tells about one advertisement.
+pub(crate) struct Seen<'a> {
+    #[allow(dead_code)] // Profile L does not use the list. A format for the background does.
+    pub service_uuids: &'a [String],
+    pub service_data: &'a [ServiceData],
+}
+
+pub(crate) fn format(f: DiscoveryFormat) -> Box<dyn Discovery> {
+    match f {
+        DiscoveryFormat::ProfileL => Box::new(ProfileL),
+    }
+}
+
+/// Text form of a 128-bit UUID, lower case.
+pub(crate) fn uuid_text(u: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(36);
+    for (i, b) in u.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Interim profile of spec 4.1: service data with a 128-bit UUID, no list of service UUIDs.
+struct ProfileL;
+
+impl Discovery for ProfileL {
+    fn plan(&self, platform: Platform, app: AppState) -> Option<ScanPlan> {
+        // iOS filters by the list of service UUIDs in the background. Profile L has none.
+        if platform == Platform::Ios && app == AppState::Background {
+            return None;
+        }
+        Some(ScanPlan {
+            service_uuids: Vec::new(),
+            service_data_uuids: vec![uuid_text(&PROFILE_L_UUID128)],
+            duplicates: true,
+        })
+    }
+
+    fn read(&self, seen: &Seen<'_>) -> Option<(Profile, AdvPayload)> {
+        let uuid = uuid_text(&PROFILE_L_UUID128);
+        let found = seen
+            .service_data
+            .iter()
+            .find(|d| d.uuid.eq_ignore_ascii_case(&uuid))?;
+        // The parser of the core checks the length and the version. It reads an AD structure, so
+        // the service data gets its header back.
+        let mut ad = vec![0, 0x21];
+        ad.extend(PROFILE_L_UUID128.iter().rev());
+        ad.extend(&found.data);
+        ad[0] = u8::try_from(ad.len() - 1).ok()?;
+        adv::parse(&ad).filter(|(p, _)| *p == Profile::L)
+    }
+
+    fn gatt(&self) -> (String, String) {
+        (
+            uuid_text(&PROFILE_L_UUID128),
+            uuid_text(&TRANSFER_CHAR_UUID128),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UUID: &str = "c616955a-b6d2-418a-b730-52c9e8818982";
+
+    fn read(uuid: &str, data: &[u8]) -> Option<(Profile, AdvPayload)> {
+        let service_data = [
+            ServiceData {
+                uuid: "0000180f-0000-1000-8000-00805f9b34fb".into(),
+                data: vec![100],
+            },
+            ServiceData {
+                uuid: uuid.into(),
+                data: data.to_vec(),
+            },
+        ];
+        ProfileL.read(&Seen {
+            service_uuids: &[],
+            service_data: &service_data,
+        })
+    }
+
+    #[test]
+    fn profile_l_reads_the_example_of_the_specification() {
+        // Appendix B, "Advertisement".
+        let data = [0x21, 0x7f, 0x26, 0x3f, 0x1b, 0x9c, 0x42, 0xe8, 0x44, 0x2d];
+        let (profile, p) = read(UUID, &data).unwrap();
+        assert_eq!(profile, Profile::L);
+        assert!(p.flags.data_ready);
+        assert_eq!(p.hint, [0x7f, 0x26, 0x3f, 0]);
+        assert_eq!(p.eid.as_slice(), &data[4..]);
+        assert!(read(&UUID.to_uppercase(), &data).is_some());
+        // Other UUID, wrong lengths, other version.
+        assert!(read("0000180f-0000-1000-8000-00805f9b34fb", &data).is_none());
+        assert!(read(UUID, &data[..9]).is_none());
+        assert!(read(UUID, &[data.as_slice(), &[0]].concat()).is_none());
+        assert!(read(UUID, &[]).is_none());
+        assert!(read(UUID, &[0x21; 300]).is_none());
+        let mut v2 = data;
+        v2[0] = 0x41;
+        assert!(read(UUID, &v2).is_none());
+    }
+
+    #[test]
+    fn profile_l_has_no_plan_for_ios_in_the_background() {
+        let plan = |p, a| ProfileL.plan(p, a);
+        assert!(plan(Platform::Ios, AppState::Background).is_none());
+        for (p, a) in [
+            (Platform::Ios, AppState::Foreground),
+            (Platform::Android, AppState::Foreground),
+            (Platform::Android, AppState::Background),
+        ] {
+            let s = plan(p, a).unwrap();
+            assert!(s.service_uuids.is_empty() && s.duplicates);
+            assert_eq!(s.service_data_uuids, [UUID]);
+        }
+    }
+}

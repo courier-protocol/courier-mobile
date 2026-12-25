@@ -1,0 +1,28 @@
+[package]
+name = "courier-mobile-core"
+description = "Courier gateway for phone apps: policy, discovery format, HTTP mapping and saved state around courier-gateway (no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# `staticlib` for iOS, `cdylib` for Android and for the generation of the bindings.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+# A gateway holds no key material. This crate MUST NOT depend on courier-security, lakers or
+# liboscore.
+[dependencies]
+courier-core.workspace = true
+courier-gateway.workspace = true
+uniffi.workspace = true
+# Saved state. Already in the tree through courier-core.
+minicbor.workspace = true
+# The trait of the random number generator that `Gateway` needs. Already in the tree.
+rand_core.workspace = true
+# Parser of HTTP/1.1 responses for the iOS transport. No dependencies.
+httparse.workspace = true
+
+[lints]
+workspace = true

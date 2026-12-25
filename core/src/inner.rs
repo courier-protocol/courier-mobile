@@ -1,0 +1,992 @@
+//! The mobile gateway: one `courier_gateway::Gateway` with the policy of the phone around it.
+
+use crate::discovery::{self, Discovery, Seen};
+use crate::guard::{Check, Guard};
+use crate::http::{self, Kind};
+use crate::peers::{Link, Peers};
+use crate::saved::{self, Saved};
+use crate::types::*;
+use crate::{default_limits, types};
+use courier_core::adv;
+use courier_core::frame::Frame;
+use courier_core::time::earliest;
+use courier_gateway::{
+    Action as GwAction, Config, ConnId, Duration, Event as GwEvent, Gateway, Instant, Location,
+    NetError, NetRequest, NetResponse, NetResult, Profile, RequestId, ServerName, Snapshot,
+};
+use rand_core::RngCore;
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
+
+/// CoreBluetooth ends no connection attempt on its own.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time between a change of the content and the save.
+const SAVE_DELAY: Duration = Duration::from_secs(10);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// An exchange without a result from the adapter. The state machine uses the same time.
+const HTTP_LOST: Duration = Duration::from_secs(60);
+
+// Time before the end of the run time (docs/design.md, Section 4.3). First values, not measured.
+const LAST_CONNECT: Duration = Duration::from_secs(6);
+const LAST_REQUEST: Duration = Duration::from_secs(3);
+const LAST_SAVE: Duration = Duration::from_secs(2);
+const HTTP_MARGIN: Duration = Duration::from_secs(1);
+
+/// Estimate for TCP and TLS of one connection.
+const CONNECTION_BYTES: u64 = 6 * 1024;
+/// Smallest limit for a response body when the data limit of the day is almost used up.
+const METERED_RESPONSE_MIN: u64 = 32 * 1024;
+const DAY_S: u64 = 86_400;
+
+/// SplitMix64. The state machine selects among waiting names with it. This needs no cryptographic
+/// quality.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    fn new() -> Self {
+        // The standard library seeds this hasher from the random numbers of the system.
+        Rng(std::hash::RandomState::new().build_hasher().finish())
+    }
+}
+
+impl RngCore for Rng {
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for c in dest.chunks_mut(8) {
+            c.copy_from_slice(&self.next_u64().to_le_bytes()[..c.len()]);
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+/// An HTTP exchange that runs in the adapter.
+struct Exchange {
+    request: RequestId,
+    kind: Kind,
+    name: ServerName,
+    uplinks: u64,
+    max: u32,
+    metered: bool,
+    deadline: Instant,
+}
+
+/// The parts of the status that need no copy of the cache.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    state: RunState,
+    pause: Option<PauseReason>,
+    forwarding: bool,
+    scanning: bool,
+    session_limit_reached: bool,
+    open_sessions: usize,
+    metered_bytes: u64,
+    totals: Totals,
+}
+
+pub(crate) struct Inner {
+    options: Options,
+    limits: Limits,
+    discovery: Box<dyn Discovery>,
+    phone: PhoneState,
+    now: Instant,
+    unix_s: u64,
+    gateway: Gateway<Rng>,
+    peers: Peers,
+    next_conn: u64,
+    /// The numbers of the adapter. The state machine starts its own numbers again when it is
+    /// replaced, so a late result could meet a new request.
+    exchanges: BTreeMap<u64, Exchange>,
+    next_exchange: u64,
+    guard: Guard,
+    totals: Totals,
+    metered_day: u64,
+    metered_bytes: u64,
+    position: Option<Location>,
+
+    /// What the state machine and the adapter know.
+    online: bool,
+    plan: Option<ScanPlan>,
+    /// The system can suspend the process at this time.
+    suspend_at: Option<Instant>,
+
+    /// The content changed since the last save.
+    dirty: bool,
+    save_at: Option<Instant>,
+    save_now: bool,
+    /// An entry of the saved file expires at this time. The core writes the file again then.
+    purge_at: Option<Instant>,
+    limits_unsaved: bool,
+
+    /// Values of one step.
+    acked: bool,
+    changed: bool,
+    shown: Option<Shown>,
+
+    fault: bool,
+    #[cfg(test)]
+    pub panic_next: bool,
+}
+
+fn config(options: &Options, limits: &Limits) -> Config {
+    Config {
+        // The discovery format decides which payloads reach the state machine.
+        profiles: vec![Profile::S, Profile::L],
+        cache_bytes: limits.cache_kib as usize * 1024,
+        send_location: limits.location != LocationUse::Off,
+        coarse_location: limits.location != LocationUse::Exact,
+        allow_private_addresses: options.allow_private_addresses,
+        ..Config::default()
+    }
+}
+
+fn permitted(mut l: Limits) -> Limits {
+    l.min_battery_percent = l.min_battery_percent.min(100);
+    l.sessions_per_hour = l.sessions_per_hour.min(1000);
+    l.cache_kib = l.cache_kib.clamp(64, 4096);
+    l
+}
+
+/// The time at which the first entry of a snapshot expires.
+fn first_expiry(s: &Snapshot, now: Instant) -> Option<Instant> {
+    let ttl = courier_core::consts::GATEWAY_UPLINK_TTL.0;
+    let ups = s.uplinks.iter().map(|u| ttl.saturating_sub(u.age.0));
+    let downs = s.downlinks.iter().map(|d| d.valid_for.0);
+    let names = s.names.iter().map(|n| n.valid_for.0);
+    let first = ups.chain(downs).chain(names).min()?;
+    Some(now.plus(Duration(first)))
+}
+
+impl Inner {
+    /// A core without a saved state.
+    pub fn new(options: Options, now: Timestamp) -> Self {
+        let limits = default_limits();
+        Inner {
+            gateway: Gateway::new(config(&options, &limits), Rng::new()),
+            discovery: discovery::format(options.discovery),
+            options,
+            limits,
+            // Nothing runs before the adapter sends the state of the phone.
+            phone: PhoneState {
+                bluetooth: BluetoothState::Off,
+                network: NetworkState::Offline,
+                battery_percent: None,
+                charging: false,
+                power_saver: false,
+                app: AppState::Background,
+                run_time_left_ms: None,
+            },
+            now: Instant(now.mono_ms),
+            unix_s: now.unix_s,
+            peers: Peers::default(),
+            next_conn: 0,
+            exchanges: BTreeMap::new(),
+            next_exchange: 0,
+            guard: Guard::default(),
+            totals: Totals {
+                since_unix_s: now.unix_s,
+                ..Totals::default()
+            },
+            metered_day: now.unix_s / DAY_S,
+            metered_bytes: 0,
+            position: None,
+            online: false,
+            plan: None,
+            suspend_at: None,
+            dirty: false,
+            save_at: None,
+            save_now: false,
+            purge_at: None,
+            limits_unsaved: false,
+            acked: false,
+            changed: false,
+            shown: None,
+            fault: false,
+            #[cfg(test)]
+            panic_next: false,
+        }
+    }
+
+    /// Takes over the content of the state file.
+    pub fn load(&mut self, bytes: &[u8]) {
+        let Some(mut s) = saved::decode(bytes, self.now) else {
+            return;
+        };
+        let elapsed = s.elapsed(self.unix_s);
+        // The wall clock moved back: the age is not known. The messages count as too old, and the
+        // limits as fresh.
+        let off_for = elapsed.unwrap_or(Duration::from_hours(24));
+        saved::shift(&mut s.guard, self.now, elapsed.unwrap_or(Duration::ZERO));
+        self.limits = permitted(s.limits);
+        self.guard = s.guard;
+        self.totals = s.totals;
+        self.metered_day = s.metered_day;
+        self.metered_bytes = s.metered_bytes;
+        let count = |c: &Snapshot| (c.names.len(), c.uplinks.len(), c.downlinks.len());
+        let before = count(&s.cache);
+        self.gateway = Gateway::new(config(&self.options, &self.limits), Rng::new());
+        self.gateway.restore(self.now, s.cache, off_for);
+        let cache = self.gateway.snapshot(self.now);
+        self.purge_at = first_expiry(&cache, self.now);
+        // Expired messages leave the file, too.
+        self.dirty = count(&cache) != before;
+    }
+
+    #[cfg(test)]
+    pub fn set_discovery(&mut self, d: Box<dyn Discovery>) {
+        self.discovery = d;
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    // --- Calls of the adapter -----------------------------------------------------------------
+
+    pub fn handle(&mut self, now: Timestamp, event: Event) -> Step {
+        if self.fault {
+            return Step::empty();
+        }
+        self.begin(now);
+        #[cfg(test)]
+        assert!(!self.panic_next, "panic of a test");
+        let mut out = Vec::new();
+        // The time can have passed the end of the run time. The event must not start new work then.
+        self.apply_policy(&mut out);
+        match event {
+            Event::Tick => self.feed(GwEvent::Tick, &mut out),
+            Event::Phone { state } => self.on_phone(state),
+            Event::Discovered {
+                peer,
+                service_uuids,
+                service_data,
+                rssi,
+                connectable,
+            } => {
+                let seen = Seen {
+                    service_uuids: &service_uuids,
+                    service_data: &service_data,
+                };
+                self.on_discovered(&peer, &seen, rssi, connectable, &mut out);
+            }
+            Event::Connected { peer, att_mtu } => self.on_connected(peer, att_mtu, &mut out),
+            Event::ConnectFailed { peer } => {
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    if matches!(p.link, Link::Connecting(_)) {
+                        p.link = Link::None;
+                        let addr = p.addr;
+                        self.feed(GwEvent::ConnectFailed { addr }, &mut out);
+                    }
+                }
+            }
+            Event::MtuChanged { peer, att_mtu } => {
+                if let Some(conn) = self.peers.conn(&peer) {
+                    let att_mtu = permitted_mtu(att_mtu);
+                    self.feed(GwEvent::MtuChanged { conn, att_mtu }, &mut out);
+                }
+            }
+            Event::Frame { peer, data } => {
+                if let Some(conn) = self.peers.conn(&peer) {
+                    self.feed(GwEvent::Frame { conn, data: &data }, &mut out);
+                }
+            }
+            Event::WritesDone { peer } => {
+                if let Some(conn) = self.peers.conn(&peer) {
+                    self.feed(GwEvent::WritesDone { conn }, &mut out);
+                }
+            }
+            // While an attempt runs, the event belongs to an earlier connection.
+            Event::Disconnected { peer } => {
+                if let Some(conn) = self.peers.conn(&peer) {
+                    self.close(conn);
+                    self.feed(GwEvent::Disconnected { conn }, &mut out);
+                }
+            }
+            Event::Http { id, result } => self.on_http(id, result, &mut out),
+            Event::Position { position } => {
+                self.position = position
+                    .filter(|_| self.limits.location != LocationUse::Off)
+                    .and_then(location);
+                self.feed(GwEvent::Position(self.position), &mut out);
+            }
+        }
+        self.finish(out)
+    }
+
+    pub fn set_limits(&mut self, now: Timestamp, limits: Limits) -> Step {
+        let old = std::mem::replace(&mut self.limits, permitted(limits));
+        self.limits_unsaved = true;
+        if self.fault {
+            return self.save_in_fault();
+        }
+        self.begin(now);
+        let mut out = Vec::new();
+        if self.limits.location == LocationUse::Off {
+            self.position = None;
+        }
+        if (old.cache_kib, old.location) != (self.limits.cache_kib, self.limits.location) {
+            self.end_links(&mut out);
+            let cache = self.gateway.snapshot(self.now);
+            self.replace_gateway();
+            self.gateway.restore(self.now, cache, Duration::ZERO);
+            self.guard.new_machine();
+            self.feed(GwEvent::Position(self.position), &mut out);
+        }
+        self.mark_dirty();
+        self.save_now = true;
+        self.finish(out)
+    }
+
+    pub fn erase(&mut self, now: Timestamp) -> Step {
+        if self.fault {
+            self.limits = default_limits();
+            self.limits_unsaved = false;
+            let mut step = Step::empty();
+            step.actions.push(Action::Save { state: Vec::new() });
+            return step;
+        }
+        self.begin(now);
+        let mut out = Vec::new();
+        self.end_links(&mut out);
+        self.replace_gateway();
+        // These tables name devices and servers. The windows only have times.
+        self.guard.holds.clear();
+        self.guard.failed_names.clear();
+        self.totals = Totals {
+            since_unix_s: self.unix_s,
+            ..Totals::default()
+        };
+        self.feed(GwEvent::Position(self.position), &mut out);
+        self.mark_dirty();
+        self.save_now = true;
+        self.finish(out)
+    }
+
+    pub fn status(&mut self, now: Timestamp) -> Status {
+        if self.fault {
+            return self.fault_status();
+        }
+        let s = self.gateway.snapshot(self.now.max(Instant(now.mono_ms)));
+        let bytes = s.uplinks.iter().map(|u| u.msg.len()).sum::<usize>()
+            + s.downlinks.iter().map(|d| d.msg.len()).sum::<usize>();
+        let shown = self.present();
+        Status {
+            state: shown.state,
+            pause: shown.pause,
+            forwarding: shown.forwarding,
+            scanning: shown.scanning,
+            session_limit_reached: shown.session_limit_reached,
+            open_sessions: shown.open_sessions as u32,
+            stored_uplinks: s.uplinks.len() as u32,
+            stored_downlinks: s.downlinks.len() as u32,
+            stored_bytes: bytes as u32,
+            servers: s.names.len() as u32,
+            metered_bytes_today: shown.metered_bytes,
+            totals: shown.totals,
+        }
+    }
+
+    // --- Internal errors ----------------------------------------------------------------------
+
+    pub fn stop_after_panic(&mut self) -> Step {
+        self.fault = true;
+        self.plan = None;
+        let mut step = Step::empty();
+        step.status_changed = true;
+        step.actions.push(Action::Scan { plan: None });
+        for (peer, _) in std::mem::take(&mut self.peers).linked() {
+            step.actions.push(Action::Disconnect { peer: peer.clone() });
+        }
+        if self.limits_unsaved {
+            step.actions.extend(self.save_in_fault().actions);
+        }
+        step
+    }
+
+    /// The choice of the user counts in this state, too. The messages are lost, because the state
+    /// machine is not usable.
+    fn save_in_fault(&mut self) -> Step {
+        self.limits_unsaved = false;
+        let mut step = Step::empty();
+        let state = self.encode(Snapshot::default());
+        step.actions.push(Action::Save { state });
+        step
+    }
+
+    pub fn fault_status(&self) -> Status {
+        Status {
+            state: RunState::Fault,
+            pause: None,
+            forwarding: false,
+            scanning: false,
+            session_limit_reached: false,
+            open_sessions: 0,
+            stored_uplinks: 0,
+            stored_downlinks: 0,
+            stored_bytes: 0,
+            servers: 0,
+            metered_bytes_today: self.metered_bytes,
+            totals: self.totals.clone(),
+        }
+    }
+
+    // --- Start and end of a step --------------------------------------------------------------
+
+    fn begin(&mut self, now: Timestamp) {
+        self.now = self.now.max(Instant(now.mono_ms));
+        self.unix_s = now.unix_s;
+        self.acked = false;
+        self.changed = false;
+        let day = now.unix_s / DAY_S;
+        if day != self.metered_day {
+            self.metered_day = day;
+            self.metered_bytes = 0;
+        }
+        self.guard.prune(self.now);
+    }
+
+    fn finish(&mut self, mut out: Vec<Action>) -> Step {
+        let now = self.now;
+        self.end_late_attempts(&mut out);
+        self.exchanges.retain(|_, x| !now.reached(x.deadline));
+        if self.gateway.next_deadline().is_some_and(|t| now.reached(t)) {
+            self.feed(GwEvent::Tick, &mut out);
+        }
+        self.apply_policy(&mut out);
+        if self.purge_at.is_some_and(|t| now.reached(t)) {
+            self.purge_at = None;
+            self.mark_dirty();
+        }
+        let quiet = self.is_quiet();
+        if self.must_save(quiet) {
+            // Before the other actions: an ACK to a device then means that the file has the
+            // message.
+            out.insert(0, self.save());
+        }
+        let shown = self.present();
+        let changed = self.shown.as_ref() != Some(&shown);
+        self.shown = Some(shown);
+        Step {
+            actions: out,
+            wake_at_mono_ms: self.wake_at().map(|t| t.max(now.plus(Duration(1))).0),
+            status_changed: changed || self.changed,
+            idle: quiet && !self.dirty,
+        }
+    }
+
+    fn present(&self) -> Shown {
+        let pause = self.pause();
+        Shown {
+            state: match pause {
+                _ if !self.limits.enabled => RunState::Off,
+                None => RunState::Running,
+                Some(_) => RunState::Paused,
+            },
+            pause: pause.filter(|_| self.limits.enabled),
+            forwarding: self.online,
+            scanning: self.plan.is_some(),
+            session_limit_reached: self.session_limit_reached(),
+            open_sessions: self.peers.open(),
+            metered_bytes: self.metered_bytes,
+            totals: self.totals.clone(),
+        }
+    }
+
+    fn wake_at(&self) -> Option<Instant> {
+        let now = self.now;
+        let mut t = self.gateway.next_deadline();
+        let mut add = |x: Option<Instant>| t = earliest(t, x);
+        for (_, p) in self.peers.linked() {
+            if let Link::Connecting(until) = p.link {
+                add(Some(until));
+            }
+        }
+        add(self.exchanges.values().map(|x| x.deadline).min());
+        add(self.save_at);
+        add(self.purge_at);
+        for before in [LAST_REQUEST, LAST_SAVE] {
+            add(self.before_suspend(before).filter(|t| !now.reached(*t)));
+        }
+        if self.limits.enabled
+            && self.limits.metered
+            && self.phone.network == NetworkState::Metered
+            && self.metered_left() == 0
+        {
+            let rest = DAY_S - self.unix_s % DAY_S;
+            add(Some(now.plus(Duration::from_secs(rest))));
+        }
+        t
+    }
+
+    // --- Policy of the phone ------------------------------------------------------------------
+
+    fn on_phone(&mut self, state: PhoneState) {
+        let background = state.app == AppState::Background;
+        if background && self.phone.app == AppState::Foreground {
+            // The system can end the process from now on.
+            self.save_now = true;
+        }
+        self.suspend_at = state
+            .run_time_left_ms
+            .filter(|_| background)
+            .map(|ms| self.now.plus(Duration(u64::from(ms))));
+        self.phone = state;
+    }
+
+    fn pause(&self) -> Option<PauseReason> {
+        let (p, l) = (&self.phone, &self.limits);
+        match p.bluetooth {
+            BluetoothState::Unsupported => return Some(PauseReason::BluetoothUnsupported),
+            BluetoothState::Denied => return Some(PauseReason::BluetoothDenied),
+            BluetoothState::Off => return Some(PauseReason::BluetoothOff),
+            BluetoothState::Ready => {}
+        }
+        if let Some(r) = self.power_pause() {
+            return Some(r);
+        }
+        let platform = self.options.platform;
+        let background = p.app == AppState::Background
+            && (!l.background || self.discovery.plan(platform, p.app).is_none());
+        background.then_some(PauseReason::Background)
+    }
+
+    /// These reasons stop the requests to servers as well.
+    fn power_pause(&self) -> Option<PauseReason> {
+        let (p, l) = (&self.phone, &self.limits);
+        if l.only_while_charging && !p.charging {
+            Some(PauseReason::NotCharging)
+        } else if !p.charging && p.battery_percent.is_some_and(|b| b < l.min_battery_percent) {
+            Some(PauseReason::Battery)
+        } else if p.power_saver {
+            Some(PauseReason::PowerSaver)
+        } else {
+            None
+        }
+    }
+
+    fn before_suspend(&self, before: Duration) -> Option<Instant> {
+        let t = self.suspend_at?;
+        Some(Instant(t.0.saturating_sub(before.0)))
+    }
+    /// Less than `before` is left of the run time.
+    fn is_late(&self, before: Duration) -> bool {
+        self.before_suspend(before)
+            .is_some_and(|t| self.now.reached(t))
+    }
+
+    fn metered_left(&self) -> u64 {
+        (u64::from(self.limits.metered_kib_per_day) * 1024).saturating_sub(self.metered_bytes)
+    }
+
+    fn may_send(&self) -> bool {
+        self.limits.enabled
+            && self.power_pause().is_none()
+            && !self.is_late(LAST_REQUEST)
+            && match self.phone.network {
+                NetworkState::Offline => false,
+                NetworkState::Unmetered => true,
+                NetworkState::Metered => self.limits.metered && self.metered_left() > 0,
+            }
+    }
+
+    fn session_limit_reached(&self) -> bool {
+        self.guard
+            .session_limit_reached(self.limits.sessions_per_hour, self.now)
+    }
+
+    fn apply_policy(&mut self, out: &mut Vec<Action>) {
+        let active = self.limits.enabled && self.pause().is_none();
+        if !active || self.is_late(LAST_SAVE) {
+            self.end_links(out);
+        }
+        // Requests that start in this call can use up the data limit.
+        while self.online != self.may_send() {
+            self.online = !self.online;
+            self.feed(GwEvent::Online(self.online), out);
+        }
+        let plan = active
+            .then(|| self.discovery.plan(self.options.platform, self.phone.app))
+            .flatten();
+        if plan != self.plan {
+            self.plan = plan.clone();
+            out.push(Action::Scan { plan });
+        }
+    }
+
+    // --- Bluetooth ----------------------------------------------------------------------------
+
+    fn on_discovered(
+        &mut self,
+        peer: &str,
+        seen: &Seen<'_>,
+        rssi: Option<i16>,
+        connectable: Option<bool>,
+        out: &mut Vec<Action>,
+    ) {
+        if self.plan.is_none() {
+            return;
+        }
+        let Some((profile, payload)) = self.discovery.read(seen) else {
+            return;
+        };
+        let Some(p) = self.peers.seen(peer, payload.eid) else {
+            return;
+        };
+        let (addr, free) = (p.addr, p.link == Link::None);
+        let connectable = connectable.unwrap_or(true)
+            && free
+            && !self.guard.is_held(&payload.eid, self.now)
+            && !self.session_limit_reached()
+            && !self.is_late(LAST_CONNECT);
+        let mut data = [0; 31];
+        let n = adv::encode(profile, &payload, &mut data);
+        let event = GwEvent::Advertisement {
+            addr,
+            data: &data[..n],
+            // iOS reports 127 if it has no value.
+            rssi: rssi.filter(|r| (-127..=20).contains(r)),
+            connectable,
+        };
+        self.feed(event, out);
+    }
+
+    fn on_connected(&mut self, peer: String, att_mtu: u16, out: &mut Vec<Action>) {
+        let p = self.peers.get_mut(&peer);
+        match p {
+            Some(p) if matches!(p.link, Link::Connecting(_)) => {
+                self.next_conn += 1;
+                let conn = ConnId(self.next_conn);
+                p.link = Link::Open(conn);
+                let addr = p.addr;
+                self.totals.sessions += 1;
+                let att_mtu = permitted_mtu(att_mtu);
+                let event = GwEvent::Connected {
+                    addr,
+                    conn,
+                    att_mtu,
+                };
+                self.feed(event, out);
+            }
+            Some(p) if matches!(p.link, Link::Open(_)) => {}
+            // The core ended this attempt, or it never asked for it.
+            _ => out.push(Action::Disconnect { peer }),
+        }
+    }
+
+    /// Records the end of a session. Returns the identifier of the peripheral.
+    fn close(&mut self, conn: ConnId) -> Option<String> {
+        let (peer, p) = self.peers.by_conn(conn)?;
+        p.link = Link::None;
+        let (peer, eid) = (peer.clone(), p.eid);
+        self.guard.session_ended(eid, self.now);
+        self.mark_dirty();
+        Some(peer)
+    }
+
+    fn end_links(&mut self, out: &mut Vec<Action>) {
+        let links: Vec<_> = self
+            .peers
+            .linked()
+            .map(|(n, p)| (n.clone(), p.addr, p.link))
+            .collect();
+        for (peer, addr, link) in links {
+            match link {
+                Link::Open(conn) => {
+                    self.close(conn);
+                    out.push(Action::Disconnect { peer });
+                    self.feed(GwEvent::Disconnected { conn }, out);
+                }
+                _ => self.end_attempt(peer, addr, out),
+            }
+        }
+    }
+
+    fn end_attempt(&mut self, peer: String, addr: courier_gateway::BleAddr, out: &mut Vec<Action>) {
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.link = Link::None;
+        }
+        out.push(Action::Disconnect { peer });
+        self.feed(GwEvent::ConnectFailed { addr }, out);
+    }
+
+    fn end_late_attempts(&mut self, out: &mut Vec<Action>) {
+        let now = self.now;
+        let late = |l: Link| matches!(l, Link::Connecting(t) if now.reached(t));
+        let late: Vec<_> = self
+            .peers
+            .linked()
+            .filter(|(_, p)| late(p.link))
+            .map(|(n, p)| (n.clone(), p.addr))
+            .collect();
+        for (peer, addr) in late {
+            self.end_attempt(peer, addr, out);
+        }
+    }
+
+    // --- State machine ------------------------------------------------------------------------
+
+    /// Gives an event to the state machine and translates its actions.
+    fn feed(&mut self, event: GwEvent<'_>, out: &mut Vec<Action>) {
+        let mut actions = Vec::new();
+        // Results that need no request.
+        let mut answers = Vec::new();
+        self.gateway.handle(self.now, event, &mut actions);
+        loop {
+            for a in actions.drain(..) {
+                if let Some(answer) = self.translate(a, out) {
+                    answers.push(answer);
+                }
+            }
+            let Some((id, result)) = answers.pop() else {
+                return;
+            };
+            let event = GwEvent::Net { id, result };
+            self.gateway.handle(self.now, event, &mut actions);
+        }
+    }
+
+    fn translate(&mut self, a: GwAction, out: &mut Vec<Action>) -> Option<(RequestId, NetResult)> {
+        match a {
+            GwAction::Connect { addr } => {
+                let until = self.now.plus(CONNECT_TIMEOUT);
+                if let Some((peer, p)) = self.peers.by_addr(addr) {
+                    p.link = Link::Connecting(until);
+                    let (service_uuid, characteristic_uuid) = self.discovery.gatt();
+                    out.push(Action::Connect {
+                        peer: peer.clone(),
+                        service_uuid,
+                        characteristic_uuid,
+                    });
+                    self.guard.session_started(self.now);
+                    self.mark_dirty();
+                }
+            }
+            GwAction::Write { conn, frame } => {
+                if let Some((peer, _)) = self.peers.by_conn(conn) {
+                    let peer = peer.clone();
+                    self.acked |= matches!(Frame::parse(&frame), Ok(Frame::Ack { .. }));
+                    out.push(Action::Write { peer, frame });
+                }
+                if self.acked {
+                    self.mark_dirty();
+                }
+            }
+            GwAction::Disconnect { conn } => {
+                if let Some(peer) = self.close(conn) {
+                    out.push(Action::Disconnect { peer });
+                }
+            }
+            GwAction::Net { id, request } => return self.start_exchange(id, request, out),
+        }
+        None
+    }
+
+    // --- Requests to servers ------------------------------------------------------------------
+
+    /// Returns the result if the request does not run.
+    fn start_exchange(
+        &mut self,
+        request: RequestId,
+        net: NetRequest,
+        out: &mut Vec<Action>,
+    ) -> Option<(RequestId, NetResult)> {
+        let refuse = |e| Some((request, Err(e)));
+        let (name, uplinks) = match &net {
+            NetRequest::Consent { name } => {
+                match self.guard.check(name, self.now) {
+                    Check::Run => self.mark_dirty(),
+                    Check::Failed => return refuse(NetError::Failed),
+                    Check::Later => return refuse(NetError::Offline),
+                }
+                (name.clone(), 0)
+            }
+            NetRequest::Sync { name, body } => (name.clone(), body.uplinks.len() as u64),
+            NetRequest::BlobMap { .. } | NetRequest::BlobData { .. } => {
+                return refuse(NetError::Failed)
+            }
+        };
+        let left = self.before_suspend(HTTP_MARGIN).map(|t| t.since(self.now));
+        let timeout = left.map_or(HTTP_TIMEOUT, |t| t.min(HTTP_TIMEOUT));
+        let Some((kind, mut http)) = http::request(&net, timeout.0 as u32) else {
+            return refuse(NetError::Failed);
+        };
+        let metered = self.phone.network == NetworkState::Metered;
+        let bytes = http::request_bytes(&http);
+        self.totals.requests += 1;
+        self.totals.bytes_sent += bytes;
+        if metered {
+            self.metered_bytes += bytes + CONNECTION_BYTES;
+            let most = self.metered_left().max(METERED_RESPONSE_MIN);
+            let most = u32::try_from(most).unwrap_or(u32::MAX);
+            http.max_response_bytes = http.max_response_bytes.min(most);
+        }
+        self.next_exchange += 1;
+        self.exchanges.insert(
+            self.next_exchange,
+            Exchange {
+                request,
+                kind,
+                name,
+                uplinks,
+                max: http.max_response_bytes,
+                metered,
+                deadline: self.now.plus(HTTP_LOST),
+            },
+        );
+        out.push(Action::Http {
+            id: self.next_exchange,
+            request: http,
+        });
+        None
+    }
+
+    fn on_http(&mut self, id: u64, result: HttpResult, out: &mut Vec<Action>) {
+        let Some(x) = self.exchanges.remove(&id) else {
+            return;
+        };
+        let bytes = http::response_bytes(&result);
+        self.totals.bytes_received += bytes;
+        if x.metered {
+            self.metered_bytes += bytes;
+        }
+        let result = http::result(x.kind, x.max, result);
+        match &result {
+            Ok(NetResponse::Sync(r)) => {
+                self.totals.uplinks_forwarded += x.uplinks;
+                self.totals.downlinks_received += r.downlinks.len() as u64;
+                self.totals.last_sync_unix_s = Some(self.unix_s);
+                if x.uplinks > 0 || !r.downlinks.is_empty() {
+                    self.mark_dirty();
+                }
+            }
+            Ok(NetResponse::Consent(c)) if c.accepts(&x.name) => {
+                self.guard.check_passed(&x.name);
+                self.mark_dirty();
+            }
+            other => {
+                self.totals.failed_requests += 1;
+                self.mark_dirty();
+                // The state machine has the same rule: without Internet access the check says
+                // nothing about the name.
+                let offline = *other == Err(NetError::Offline) || !self.online;
+                if x.kind == Kind::Consent && !(other.is_err() && offline) {
+                    self.guard.check_failed(&x.name, self.now);
+                }
+            }
+        }
+        let id = x.request;
+        self.feed(GwEvent::Net { id, result }, out);
+    }
+
+    // --- Saved state --------------------------------------------------------------------------
+
+    /// Starts an empty state machine. The adapter can still work for the old one: the table of
+    /// exchanges no longer has these numbers.
+    fn replace_gateway(&mut self) {
+        self.gateway = Gateway::new(config(&self.options, &self.limits), Rng::new());
+        self.exchanges.clear();
+        self.online = false;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.changed = true;
+    }
+
+    /// No session, no request, and nothing that starts within the next seconds.
+    fn is_quiet(&self) -> bool {
+        let soon = self.now.plus(LAST_REQUEST);
+        self.peers.linked().next().is_none()
+            && self.exchanges.is_empty()
+            && !(self.online
+                && self
+                    .gateway
+                    .next_deadline()
+                    .is_some_and(|t| soon.reached(t)))
+    }
+
+    fn must_save(&mut self, quiet: bool) -> bool {
+        let forced = std::mem::take(&mut self.save_now);
+        if !self.dirty {
+            return false;
+        }
+        let at = *self.save_at.get_or_insert(self.now.plus(SAVE_DELAY));
+        let has_budget = self.suspend_at.is_some();
+        forced
+            || self.now.reached(at)
+            || (has_budget && (self.acked || quiet || self.is_late(LAST_SAVE)))
+    }
+
+    fn save(&mut self) -> Action {
+        self.dirty = false;
+        self.save_at = None;
+        self.limits_unsaved = false;
+        let cache = self.gateway.snapshot(self.now);
+        self.purge_at = first_expiry(&cache, self.now);
+        Action::Save {
+            state: self.encode(cache),
+        }
+    }
+
+    fn encode(&self, cache: Snapshot) -> Vec<u8> {
+        let s = Saved {
+            unix_s: self.unix_s,
+            limits: self.limits.clone(),
+            cache,
+            guard: self.guard.clone(),
+            totals: self.totals.clone(),
+            metered_day: self.metered_day,
+            metered_bytes: self.metered_bytes,
+        };
+        saved::encode(&s, self.now)
+    }
+
+    #[cfg(test)]
+    pub fn peers_mut(&mut self) -> &mut Peers {
+        &mut self.peers
+    }
+
+    #[cfg(test)]
+    pub fn check_invariants(&self) {
+        assert!(self.peers.len() <= crate::peers::PEERS_MAX);
+        assert!(self.peers.linked().count() <= self.gateway.config().max_connections);
+        assert!(self.online == self.may_send() && self.online == self.present().forwarding);
+    }
+}
+
+impl Step {
+    fn empty() -> Step {
+        Step {
+            actions: Vec::new(),
+            wake_at_mono_ms: None,
+            status_changed: false,
+            idle: true,
+        }
+    }
+}
+
+/// ATT permits 23 to 517.
+fn permitted_mtu(m: u16) -> u16 {
+    m.clamp(courier_core::consts::ATT_MTU_MIN, 517)
+}
+
+/// Degrees to the unit of spec 6.3, 1e-4 degrees.
+fn location(p: types::Position) -> Option<Location> {
+    let valid = p.latitude.abs() <= 90.0 && p.longitude.abs() <= 180.0;
+    valid.then(|| Location {
+        lat: (p.latitude * 1e4).round() as i32,
+        lon: (p.longitude * 1e4).round() as i32,
+        accuracy: p.accuracy_m,
+    })
+}

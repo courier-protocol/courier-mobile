@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = ["core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+courier-mobile-core = { path = "core" }
+courier-core = { path = "../courier/crates/courier-core", features = ["std"] }
+courier-gateway = { path = "../courier/crates/courier-gateway" }
+# Test kit only.
+courier-device = { path = "../courier/crates/courier-device" }
+courier-security = { path = "../courier/crates/courier-security", features = ["std"] }
+courier-server = { path = "../courier/crates/courier-server" }
+courier-net = { path = "../courier/crates/courier-net", default-features = false, features = ["server"] }
+courier-sim = { path = "../courier/crates/courier-sim" }
+
+uniffi = "0.33.0"
+minicbor = { version = "2.3", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.6.4", default-features = false }
+httparse = "1.10"
+heapless = "0.9"
+
+# courier-device and courier-server use lakers-shared 0.8.0. The Courier repository requires these
+# entries in every workspace that builds this crate (its ARCHITECTURE.md, Section 4.2, defect 7).
+[profile.dev.package.lakers-shared]
+overflow-checks = false
+[profile.release.package.lakers-shared]
+overflow-checks = false
+
+# The cryptography of the test kit is slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The core catches a panic at the border to the app (docs/design.md, Section 3.8). This needs
+# unwinding. Do not set `panic = "abort"` in a profile.
+[profile.release]
+panic = "unwind"
