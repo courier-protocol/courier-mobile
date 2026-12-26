@@ -52,6 +52,11 @@ gateway.setLimits {
 The library stores the limits. Read the values that apply with
 `gateway.limits`, because the library corrects values outside the range.
 
+Known defect: do not call `setLimits` before the first unlock of the phone
+after a restart. The state file is not readable then, and `setLimits`
+replaces it. The stored messages and the stored limits are lost. `resume()`
+waits in this case. The README lists the other known defects.
+
 ## Status
 
 ```swift
