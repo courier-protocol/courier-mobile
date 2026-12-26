@@ -25,9 +25,16 @@ echo "Mac tests passed."
 
 device=$(xcrun simctl create courier-mobile-test "${SIMULATOR:-iPhone 17}")
 trap 'xcrun simctl shutdown "$device" 2>/dev/null || true; xcrun simctl delete "$device"' EXIT
+result=$scratch/simulator.xcresult
+rm -rf "$result"
 xcodebuild test -quiet -scheme courier-mobile -destination "id=$device" \
     -derivedDataPath "$scratch/simulator" -parallel-testing-enabled NO \
-    SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+    -resultBundlePath "$result" SWIFT_TREAT_WARNINGS_AS_ERRORS=YES || {
+    # The output of xcodebuild has only the names of the failed tests.
+    xcrun xcresulttool get test-results summary --path "$result" |
+        grep -E '"(testName|failureText)"' >&2
+    exit 1
+}
 echo "Simulator tests passed."
 unset COURIER_MOBILE_TESTING
 
