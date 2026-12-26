@@ -12,6 +12,8 @@ xcodebuild build -quiet -scheme CourierExample -configuration Release \
 app=$out/CourierExample.app
 rm -rf "$app"; mkdir -p "$app"
 cp "$out/derived/Build/Products/Release-iphonesimulator/CourierExample" Info.plist "$app/"
+# The privacy manifest of the package.
+cp -R "$out/derived/Build/Products/Release-iphonesimulator/courier-mobile_CourierMobile.bundle" "$app/"
 # Ad hoc, without an identity. The simulator accepts no app without a signature.
 codesign --force --sign - "$app"
 echo "$app"

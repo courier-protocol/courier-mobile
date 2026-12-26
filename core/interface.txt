@@ -76,6 +76,7 @@ public struct Status: Equatable, Hashable
     public var scanning: Bool
     public var sessionLimitReached: Bool
     public var openSessions: UInt32
+    public var devicesInRange: UInt32
     public var storedUplinks: UInt32
     public var storedDownlinks: UInt32
     public var storedBytes: UInt32
@@ -127,6 +128,7 @@ public enum BluetoothState: Equatable, Hashable
     case off
     case denied
     case unsupported
+    case notDeclared
 public struct FfiConverterTypeBluetoothState: FfiConverterRustBuffer
 public func FfiConverterTypeBluetoothState_lift(_ buf: RustBuffer) throws -> BluetoothState
 public enum DiscoveryFormat: Equatable, Hashable
@@ -144,6 +146,7 @@ public enum Event: Equatable, Hashable
     case writesDone(peer: String)
     case disconnected(peer: String)
     case http(id: UInt64, result: HttpResult,receivedBytes: UInt64)
+    case saveFailed
     case position(position: Position?)
 public struct FfiConverterTypeEvent: FfiConverterRustBuffer
 public func FfiConverterTypeEvent_lift(_ buf: RustBuffer) throws -> Event
@@ -180,9 +183,11 @@ public enum PauseReason: Equatable, Hashable
     case bluetoothOff
     case bluetoothDenied
     case bluetoothUnsupported
+    case bluetoothNotDeclared
     case battery
     case notCharging
     case powerSaver
+    case storage
     case background
 public struct FfiConverterTypePauseReason: FfiConverterRustBuffer
 public func FfiConverterTypePauseReason_lift(_ buf: RustBuffer) throws -> PauseReason

@@ -54,6 +54,8 @@ struct GatewayView: View {
             case .bluetoothUnsupported: "This phone has no Bluetooth"
             case .battery, .notCharging: "Paused. Charge the phone"
             case .powerSaver: "Paused in low power mode"
+            // Android only.
+            case .bluetoothNotDeclared: "Paused"
             case .storage: "Paused. Free some storage on the phone"
             case .background, nil: "Paused"
             }

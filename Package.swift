@@ -24,7 +24,8 @@ let package = Package(
         .target(
             name: "CourierMobile",
             dependencies: ["CourierMobileCore"],
-            path: "apple/Sources/CourierMobile"),
+            path: "apple/Sources/CourierMobile",
+            resources: [.copy("PrivacyInfo.xcprivacy")]),
     ])
 
 if testing {
