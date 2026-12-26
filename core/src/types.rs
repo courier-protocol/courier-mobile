@@ -366,5 +366,8 @@ pub struct Totals {
     pub bytes_sent: u64,
     /// Bytes that the connections received, with TLS.
     pub bytes_received: u64,
+    /// The part of `bytes_sent` and `bytes_received` that belongs to metered networks. The rest
+    /// went over networks that are not metered.
+    pub bytes_metered: u64,
     pub last_sync_unix_s: Option<u64>,
 }

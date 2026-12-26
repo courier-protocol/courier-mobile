@@ -16,7 +16,7 @@ use courier_gateway::{
 };
 use minicbor::{Decoder, Encoder};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const HASH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,10 +104,11 @@ fn write(e: &mut Enc, s: &Saved, now: Instant) -> Result<(), EncError> {
     }
 
     let t = &s.totals;
-    e.array(9)?.u64(t.since_unix_s)?.u64(t.sessions)?;
+    e.array(10)?.u64(t.since_unix_s)?.u64(t.sessions)?;
     e.u64(t.uplinks_forwarded)?.u64(t.downlinks_received)?;
     e.u64(t.requests)?.u64(t.failed_requests)?;
     e.u64(t.bytes_sent)?.u64(t.bytes_received)?;
+    e.u64(t.bytes_metered)?;
     match t.last_sync_unix_s {
         Some(v) => e.u64(v)?,
         None => e.null()?,
@@ -257,7 +258,7 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
         };
         Some((name, w))
     })?;
-    array(d, 9)?;
+    array(d, 10)?;
     let totals = Totals {
         since_unix_s: d.u64().ok()?,
         sessions: d.u64().ok()?,
@@ -267,6 +268,7 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
         failed_requests: d.u64().ok()?,
         bytes_sent: d.u64().ok()?,
         bytes_received: d.u64().ok()?,
+        bytes_metered: d.u64().ok()?,
         last_sync_unix_s: d.decode().ok()?,
     };
     Some(Saved {
@@ -368,6 +370,7 @@ mod tests {
             totals: Totals {
                 since_unix_s: 1,
                 sessions: 2,
+                bytes_metered: 5,
                 last_sync_unix_s: Some(3),
                 ..Totals::default()
             },

@@ -106,6 +106,7 @@ public struct Totals: Equatable, Hashable
     public var failedRequests: UInt64
     public var bytesSent: UInt64
     public var bytesReceived: UInt64
+    public var bytesMetered: UInt64
     public var lastSyncUnixS: UInt64?
 public struct FfiConverterTypeTotals: FfiConverterRustBuffer
 public func FfiConverterTypeTotals_lift(_ buf: RustBuffer) throws -> Totals

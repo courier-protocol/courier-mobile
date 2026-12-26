@@ -953,6 +953,7 @@ impl Inner {
         self.totals.requests += 1;
         self.totals.bytes_sent += bytes;
         if reserved > 0 {
+            self.totals.bytes_metered += bytes;
             self.metered_bytes += reserved;
             // The save comes before the request, so the count survives the end of the process.
             self.mark_dirty();
@@ -992,6 +993,7 @@ impl Inner {
         };
         self.totals.bytes_received += received;
         if x.reserved > 0 {
+            self.totals.bytes_metered += received;
             // At 00:00 UTC the count started again, without the reserved bytes.
             if x.day == self.metered_day {
                 self.metered_bytes = self.metered_bytes.saturating_sub(x.reserved);
