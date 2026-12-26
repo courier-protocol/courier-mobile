@@ -14,7 +14,7 @@ concurrency:
 
 env:
   # The commit of https://github.com/courier-protocol/courier that the library builds with.
-  COURIER_COMMIT: 6f27e4de65fb179d691811646fa46a5bad162e3f
+  COURIER_COMMIT: 22ebea814cfd2aba487cd80642f206fa8e830807
 
 jobs:
   check:
