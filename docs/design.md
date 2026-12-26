@@ -703,6 +703,8 @@ pub struct Totals {
     pub failed_requests: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// The part of `bytes_sent` and `bytes_received` that belongs to metered networks.
+    pub bytes_metered: u64,
     pub last_sync_unix_s: Option<u64>,
 }
 ```
@@ -771,29 +773,47 @@ The core returns `Action::Save`:
 
 - immediately after `set_limits` and `erase`, and when the app goes to the
   background,
-- at most 10 s after a change,
+- in the step of an ACK,
+- in the step of a connection, of a consent check and of a request on a metered
+  network, and when a session ends or a request fails,
+- at most 10 s after any other change, for example the counters after a sync,
 - when a stored message expires, so the file does not keep it,
-- with a budget of the system (Section 4.3): in the step of an ACK, when
-  the core has no more work, and 2 s before the end.
+- with a budget of the system (Section 4.3): when the core has no more work,
+  and 2 s before the end.
 
-`Save` is always the first action of its step. An ACK to a device in the
-same step then means that the file has the message. The adapter executes
-the actions in order and writes the file before it goes on.
+`Save` is the first action of its step. The adapter executes the actions in
+order and writes the file before it goes on. An ACK then means that the file
+has the message, and a connection or a request goes out only after the file has
+it in its count.
 
-If the write fails, the adapter executes no `Write` of this step and sends
-`Event::SaveFailed` as its next event. The core then ends the sessions, stops
-the scan and reports `PauseReason::Storage`. It returns the next `Save` after
-10 s, and again every 10 s. A `Save` without a following `SaveFailed` ends the
-pause. Requests to servers continue.
-Without a budget an ACK can be up to 10 s older than the file. If the
-process ends in this time, the uplink is lost for the gateway. The device
-offers it again (spec 4.5). The test of a stop at every point shows this.
+If the write fails, the adapter executes no `Write` and no `Connect` of this
+step, and starts no `Http`. It sends `Event::SaveFailed` as its next event, and
+then the result `Offline` for each `Http` of the step. The core ends the
+sessions, stops the scan and reports `PauseReason::Storage`. It returns the next
+`Save` after 10 s, and again every 10 s. A `Save` without a following
+`SaveFailed` ends the pause.
+
+During this pause:
+
+- Nothing goes out on a metered network, because the count of the day would be
+  lost with the process.
+- The core starts no consent check, because the limit for the checks would be
+  lost. Messages for a server without a valid check wait.
+- Syncs with a known server on another network continue. The step has no action
+  that needs the file, so a repeated `Save` is its last action. A failure then
+  does not stop a sync of the same step.
+
+Each `Save` writes the whole file. In the simulation the first exchange with a
+device has 7 saves, and a later one has 4. The time and the energy for them on a
+phone are not measured.
 
 At a start the core computes `off_for` from `unix_s` of the save and the
 present `unix_s`. If the present value is lower, the wall clock moved back
 and the age is not known. The core then uses 24 h, which drops all messages
 (`Gateway::restore`). The limits and the totals stay. The times of the guard
-count as if no time passed.
+count as if no time passed. The wall clock has whole seconds, so the guard counts
+1 s less than the difference. Many starts of the app within a second then do not
+end the limits early.
 
 The guard keeps the limits of the specification over a relaunch. `Snapshot`
 has the caches only. A process that the system starts again every few
@@ -821,8 +841,9 @@ sighting is still recorded.
 The core refuses a sync before the end of its wait and sends nothing. The rules
 for the wait are the ones of the state machine. A new network ends the wait
 after a failure and not the wait that a server asked for. The first state of
-the phone after a start is not a new network. A failed sync leads to a `Save`
-in the same step.
+the phone after a start is not a new network. A connection, the end of a session,
+a consent check and a failed request lead to a `Save` in the same step, so the
+limits also hold if the process ends directly after it.
 
 These gaps stay:
 
@@ -830,6 +851,8 @@ These gaps stay:
   device gave in `info`. After a relaunch the phone can therefore connect to
   the same device within 60 s if it advertises another of its EIDs.
   `sessions_per_hour` bounds this.
+- If the process ends during a session, the saved state has the connection but
+  no hold-down for the device. `sessions_per_hour` bounds this, too.
 - The limit of 10 unknown hints per hour (spec 4.6) starts again at a
   relaunch. `sessions_per_hour` and the limit for consent checks bound this.
 - The time of the last sync of sightings is lost. Sightings are not in the
@@ -849,8 +872,9 @@ These gaps stay:
    Add no header to the request of the core.
 7. After a wake-up send `Phone` with the new run time before any other
    event.
-8. After a failed `Save` execute no `Write` of the same step, and send
-   `SaveFailed` before any other event.
+8. After a failed `Save` execute no `Write`, no `Connect` and no `Http` of the
+   same step that comes after it. Send `SaveFailed` before any other event, and
+   then `Http` with the result `Offline` for each request that did not start.
 9. Count the bytes of an exchange below TLS, and end it at
    `max_received_bytes`.
 10. If `status` reports `Fault`, send `Tick` once.
@@ -972,8 +996,8 @@ The core computes `suspend_at = now + run_time_left_ms`. Order of work:
 
 1. Messages that a device already gave to the gateway come first. The
    state machine sends ACK for an uplink when the uplink is in the cache.
-   The core returns `Save` in the same step as this ACK while a budget
-   exists. A message with an ACK is then on disk before anything else
+   The core returns `Save` in the same step as this ACK, with and without a
+   budget. A message with an ACK is then on disk before anything else
    happens.
 2. Open sessions continue. A session needs no decision of the core.
 3. Stored uplinks go to their servers, if the network limit allows.
@@ -1246,7 +1270,13 @@ the phone. The rules:
    completely, at least with the reserved size. An exchange without a result
    also counts completely.
 5. The saved state has the reservation before the request goes out. The end
-   of the process does not give it back.
+   of the process does not give it back. If the file is not writable, no request
+   goes out (Section 3.9).
+
+The count of the day can stay the same although bytes arrived, because a failed
+exchange counts with its reserved size. An app that shows the use of other
+networks takes `bytes_sent + bytes_received - bytes_metered` of the totals. An
+exchange belongs to the network on which it started.
 
 `NoConnection` counts by the bytes and not completely. No request went out, and
 the count is exact. Otherwise a device with server names that do not resolve
@@ -1447,11 +1477,12 @@ requires this for every workspace that builds this crate.
 | Limits | Each `PauseReason` stops the scan and gives the right status. Metered off: the uplink is stored and sent on an unmetered network. The data counter stops requests at the limit and starts again on the next day. Exchanges at the same time reserve their bytes |
 | Location | No position in any sync request with `Off`. Rounded values with `Coarse` |
 | Sessions per hour | No `Connect` above the limit, also after a relaunch. The scan continues |
-| Stop at every point | The process ends before each call of the core and before each action of two exchanges, in the foreground and with a budget. The server gets each uplink once, the device gets its response, the limits stay |
-| Budget | With 5 s left there is no `Connect`. With a budget the `Save` is in the step of the ACK. At the end of the budget the core returns `Save` and `Disconnect` for every open session |
+| Stop at every point | The process ends before each call of the core and before each action of two exchanges, in the foreground and with a budget. The server gets each uplink once, the device gets its response, the limits stay. The `Save` is in the step of the ACK: after a stop at this point the uplink reaches the server without the device |
+| Budget | With 5 s left there is no `Connect`. At the end of the budget the core returns `Save` and `Disconnect` for every open session |
 | Relaunch | Save, new core, restore: the stored uplink reaches the server. A device with a hold-down gets no `Connect` for the rest of the 60 s. A wall clock that moved back drops the messages and keeps the limits |
 | Waits | A server that answers 503 with `Retry-After: 3600`, and a server that fails, with a relaunch every 30 s: the requests keep the distance. A new network ends only the wait after a failure |
-| Failed save | No ACK, no session and no scan while the file is not writable. One attempt every 10 s. Stored messages still go out |
+| Failed save | No ACK, no session and no scan while the file is not writable, in the foreground and with a budget. One attempt every 10 s. Stored messages for a known server still go out on a network that is not metered. On a metered network 10 starts of the app send nothing |
+| Counters | A failed exchange on a metered network and on another one: `bytes_metered` has all bytes or none |
 | Devices in range | The count with address changes, after the end of the advertisements, and with the gateway off |
 | Handles | 600 peers: the table stays at 512 and a connected peer keeps its mapping. Events for an unknown peer have no effect |
 | Discovery | `ProfileL`: plan per platform and app state, a foreign discovery, a payload with a wrong length. Another format in place of `ProfileL` works without a change of the interface |
@@ -1459,7 +1490,7 @@ requires this for every workspace that builds this crate.
 | HTTP/1.1 | Content-Length, chunked, end at close, a body above the limit, a status line that is malformed, partial input at every byte position |
 | Address filter | `allowed_addresses` with private, loopback, own prefix and NAT64 addresses, and with text that is no address |
 | Panic | A test hook makes the core panic. The call returns, the status is `Fault`, the scan stops. After a panic in `status` the next step has the actions that stop the work |
-| Hostile device | Sessions with 8 new names each: at most 30 consent checks per hour and 10 failed ones, with and without relaunches. Uplinks for 400 names: the cache shares hold and the file stays small. Random frames in a session. An attempt without a result ends after 10 s |
+| Hostile device | Sessions with 8 new names each: at most 30 consent checks per hour and 10 failed ones, without relaunches and with relaunches after 0 s, 0.1 s, 5 s, 9 s and 11 s. The limit of sessions and the hold-down with relaunches at once. Uplinks for 400 names: the cache shares hold and the file stays small. Random frames in a session. An attempt without a result ends after 10 s |
 | Hostile server | Consent for another name, damaged CBOR, a wrong content type, redirect, body above the limit: no device data goes out. The largest answers on a metered network stay below the limit of the day. 100 downlinks per response: the server stays in its share. A late or repeated result has no effect |
 | HTTPS | A client with the codec of the core against `TlsServer`: a complete exchange, redirect, large body, TLS 1.2 only, wrong name |
 | Random input | Random events and random bytes for the saved state and for `http1_decode`. No panic, the invariants hold |
@@ -1482,7 +1513,8 @@ it with fakes.
 | Mobile data off, run time in the background, `deliverStored`, `erase`, an attempt without a result | `SimDevice` | `SimServer` | Both |
 | A state file that is not readable yet stays as it is, and the gateway reads it later. `setLimits` and `erase` before that apply after it | `SimDevice` | none | Both |
 | A cancelled `deliverStored`: the core saved and forwards nothing more. Another delivery continues | `SimDevice` | without a result | Both |
-| A write of the state file that fails: no frame to the device, and the pause `storage` | `SimDevice` | `SimServer` | Both |
+| A write of the state file that fails in the step of the first ACK, with the app open: no further frame to the device, and the pause `storage` | `SimDevice` | `SimServer` | Both |
+| A state file that is not writable on a metered network: three starts send no request | `SimDevice` | `SimServer` | Both |
 | An internal error in `status`: the adapter gets the stop actions | none | none | Both |
 | The values of the Bluetooth permission, and the privacy manifest in the bundle | none | none | Both |
 | The state file has the backup flag. The simulator reports no protection class, so the class is not verified | none | none | Both |
@@ -1609,7 +1641,7 @@ Acceptance criteria:
 
 Results on 2026-12-26 (Xcode 27.2, Swift 6.4.2, simulator with iOS 27.0):
 
-1. `scripts/test-apple.sh` passes: 32 tests on macOS and the same 32 in the
+1. `scripts/test-apple.sh` passes: 33 tests on macOS and the same 33 in the
    simulator, the build for iPhone without signing, and the lint. Swift 6
    mode, warnings are errors.
 2. The XCFramework has the slices `ios-arm64`, `ios-arm64-simulator` and
@@ -1658,7 +1690,7 @@ compiles, the JVM tests pass, and the core builds for `arm64-v8a` and
 
 Results on 2026-12-26 (JDK 21, Gradle 9.1.0, no Android SDK):
 
-1. `scripts/check-android.sh` passes: 37 tests of the module `adapter` on a
+1. `scripts/check-android.sh` passes: 38 tests of the module `adapter` on a
    Java virtual machine, and the type check of the module `courier-mobile`
    and of a sample app against `org.robolectric:android-all`.
 2. The code has two modules, not one (Section 2.3). The logic is in
@@ -1749,9 +1781,16 @@ write, and the scan permission on Android. They are corrected, each with a
 test that failed before or fails without the correction. Sections 3.8, 3.9,
 4.3, 6.4 and 9.3 describe the present behaviour.
 
+A second review on the same day showed that the correction of the ACK worked
+only with a budget of the system, so not while the app is open. It also found
+that the count of metered bytes and the hourly limits did not hold if the file is
+not writable or if the process ends within 10 s. Both are corrected with tests.
+
 These limits stay:
 
 - The gaps of the guard (Section 3.9).
+- While the state file is not writable, messages for a server without a valid
+  consent check wait, and nothing goes out on a metered network (Section 3.9).
 - The data counter does not have the bytes named at the end of Section 6.4.
 - The relay of the Android transport ran on a Java virtual machine only.
 - `Totals::downlinks_received` counts what a server sent, not what a device
@@ -1759,7 +1798,10 @@ These limits stay:
 - One permission covers mobile data and Low Data Mode.
 - iOS: the status is `BluetoothOff` from the start until the system tells the
   state of Bluetooth.
-- Without a budget an ACK can be up to 10 s older than the file (Section 3.9).
+- Changes that are no message, no limit and no failure reach the file up to 10 s
+  later (Section 3.9). If the process ends in this time, the gateway can send a
+  message again that a server already has, and loses a downlink that it just
+  received.
 
 ## 10. Sources
 

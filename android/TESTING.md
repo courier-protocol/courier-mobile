@@ -14,7 +14,7 @@ The first run downloads the dependencies, with a framework jar of about
 
 | Part | It proves | It does not prove |
 |------|-----------|-------------------|
-| `:adapter:test`, `GatewayTest` | A message goes from the simulated device through `CourierGateway`, the core and the server of the test kit and back, also over HTTPS. A new process sends a stored uplink. A damaged file switches the gateway off. `deliverStored` works with a simulated clock jump. No ACK after a failed write of the file | Anything about Bluetooth or Android |
+| `:adapter:test`, `GatewayTest` | A message goes from the simulated device through `CourierGateway`, the core and the server of the test kit and back, also over HTTPS. A new process sends a stored uplink. A damaged file switches the gateway off. `deliverStored` works with a simulated clock jump. No ACK, no connection and no request after a failed write of the file | Anything about Bluetooth or Android |
 | `:adapter:test`, `TransportTest` | TLS 1.3 only, check of name and certificate authority, address filter, no redirect, size limit, limit of the received bytes below TLS, no extra headers, on the JVM | The TLS stack and the trust store of Android |
 | `:adapter:test`, `LinksTest`, `ScanScheduleTest`, `PhoneRulesTest`, `BluetoothStateTest` | The order of the GATT steps and the writes, the limits for scan starts, the network state, the foreground state, the state file | That Android behaves as these classes assume |
 | `:stubcheck:compileKotlin` | The Android classes and the sample app compile without warnings against `android-all` | The build with the SDK, lint, the behaviour |

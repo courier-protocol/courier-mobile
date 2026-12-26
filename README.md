@@ -39,9 +39,11 @@ the limits that stay. The most important ones:
   repeated packets. It was not compared with the count of an operator.
 - After a restart of the app the phone can connect to the same device within
   60 s if the device advertises another identifier.
-- Without a time limit of the system the state file is written up to 10 s
-  after the gateway accepted a message. If the process ends in this time, the
-  gateway loses the message. The device offers it again.
+- While the phone cannot write the state file, for example with a full storage,
+  the gateway takes no messages and sends nothing on a metered network. Messages
+  for a server that the phone did not check yet wait, too.
+- The gateway writes the whole state file several times for each device that it
+  serves. The effect on the battery and the storage of a phone is not measured.
 
 ## What is measured and what is not
 
@@ -50,9 +52,9 @@ Xcode 27.2). Other builds ran at the same time.
 
 | What | Result |
 |------|--------|
-| `scripts/check.sh` | Passed. 66 Rust tests passed, 1 ignored (the measurement below) |
-| `scripts/test-apple.sh` | Passed. 32 Swift tests on macOS and 32 in the iOS 27.0 simulator |
-| `scripts/check-android.sh` | Passed. 37 tests on a Java virtual machine (JDK 21), and a type check of the Android classes. No Android SDK |
+| `scripts/check.sh` | Passed. 71 Rust tests passed, 1 ignored (the measurement below) |
+| `scripts/test-apple.sh` | Passed. 33 Swift tests on macOS and 33 in the iOS 27.0 simulator |
+| `scripts/check-android.sh` | Passed. 38 tests on a Java virtual machine (JDK 21), and a type check of the Android classes. No Android SDK |
 | Example app | Starts in the iOS 27.0 simulator with the gateway off |
 | Discoveries that the core handles per second (release build) | 498279 with 20 devices, 63711 with a new EID each time |
 | Executable of the example app (release, arm64 simulator, with the ad hoc signature) | 1.4 MB |
