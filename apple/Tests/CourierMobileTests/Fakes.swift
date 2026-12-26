@@ -243,3 +243,11 @@ final class FaultyCore: GatewayCoreProtocol, @unchecked Sendable {
         return status
     }
 }
+
+/// Requests have no result for a long time.
+struct SilentTransport: Transport {
+    func exchange(_ request: HttpRequest, metered: Bool) async -> (HttpResult, received: UInt64) {
+        try? await Task.sleep(for: .seconds(100))
+        return (.failed, 0)
+    }
+}

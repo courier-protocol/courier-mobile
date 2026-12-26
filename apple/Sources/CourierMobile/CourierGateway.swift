@@ -57,6 +57,9 @@ public final class CourierGateway: @unchecked Sendable {
     private var core: any GatewayCoreProtocol
     /// The core has the content of the file. Before that, the gateway does not write the file.
     private var isLoaded = false
+    private var isReadingAgain = false
+    /// Calls of the app that wait for the content of the file.
+    private var waiting: [(CourierGateway) -> Void] = []
     private var isStarted = false
     private var radio: Radio?
     private var events: [Event] = []
@@ -71,7 +74,14 @@ public final class CourierGateway: @unchecked Sendable {
     private var runTimeEnd: UInt64?
 
     private var watchers: [UUID: AsyncStream<Status>.Continuation] = [:]
-    private var deliveries: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private struct Delivery {
+        let continuation: CheckedContinuation<Bool, Never>
+        /// On the clock of the core.
+        let end: UInt64
+    }
+    private var deliveries: [UUID: Delivery] = [:]
+    /// Swift tasks that the app cancelled before their delivery began.
+    private var cancelled: Set<UUID> = []
 
     /// Creates the gateway and reads its file. It starts nothing.
     public convenience init(configuration: Configuration = Configuration()) {
@@ -119,14 +129,7 @@ public final class CourierGateway: @unchecked Sendable {
     /// Continues with the stored limits. Call it at every start of the app: the system can start
     /// the app for a Bluetooth event.
     public func resume() {
-        queue.async { [self] in
-            load()
-            guard isLoaded else {
-                queue.asyncAfter(deadline: .now() + 5) { [weak self] in self?.resume() }
-                return
-            }
-            startIfEnabled()
-        }
+        queue.async { self.whenLoaded { $0.startIfEnabled() } }
     }
 
     /// The limits that apply.
@@ -134,16 +137,17 @@ public final class CourierGateway: @unchecked Sendable {
 
     /// Changes the limits of the user and stores them. The first change to `enabled` shows the
     /// Bluetooth permission dialog of the system.
-    public func setLimits(_ change: (inout Limits) -> Void) {
+    ///
+    /// The stored limits are not readable before the first unlock after a restart of the phone. The
+    /// gateway then runs `change` later, when it read them. Until then `limits` has the defaults.
+    public func setLimits(_ change: @escaping @Sendable (inout Limits) -> Void) {
         onQueue {
-            load()
-            // A user is present, so the phone is unlocked. A file that is still not readable is
-            // damaged.
-            isLoaded = true
-            var limits = core.limits()
-            change(&limits)
-            perform(core.setLimits(now: .now, limits: limits))
-            startIfEnabled()
+            whenLoaded {
+                var limits = $0.core.limits()
+                change(&limits)
+                $0.perform($0.core.setLimits(now: .now, limits: limits))
+                $0.startIfEnabled()
+            }
         }
     }
 
@@ -181,13 +185,13 @@ public final class CourierGateway: @unchecked Sendable {
                 queue.async { self.deliver(id, continuation, within: time) }
             }
         } onCancel: {
-            queue.async { self.endDelivery(id) }
+            queue.async { self.cancelDelivery(id) }
         }
     }
 
     /// Deletes all stored messages, server names and counters. The limits stay.
     public func erase() {
-        onQueue { perform(core.erase(now: .now)) }
+        onQueue { whenLoaded { $0.perform($0.core.erase(now: .now)) } }
     }
 
     /// Runs `body` on the queue. `setLimits` calls code of the app, which can use the gateway.
@@ -209,6 +213,11 @@ public final class CourierGateway: @unchecked Sendable {
 
     /// The file is not readable before the first unlock after a restart of the phone. The gateway
     /// then stays off, keeps the file and tries again later.
+    private func whenLoaded(_ work: @escaping (CourierGateway) -> Void) {
+        load()
+        if isLoaded { work(self) } else { waiting.append(work) }
+    }
+
     private func load() {
         guard !isLoaded else { return }
         do {
@@ -217,7 +226,17 @@ public final class CourierGateway: @unchecked Sendable {
             isLoaded = true
         } catch {
             log.error("The state file is not readable")
+            guard !isReadingAgain else { return }
+            isReadingAgain = true
+            queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                self?.isReadingAgain = false
+                self?.load()
+            }
+            return
         }
+        let calls = waiting
+        waiting = []
+        for call in calls { call(self) }
     }
 
     private func startIfEnabled() {
@@ -278,7 +297,7 @@ public final class CourierGateway: @unchecked Sendable {
         isWorking = false
         // Before the first report of the sensors the core does not know the network.
         if isIdle, readings != nil {
-            deliveries.keys.forEach(endDelivery)
+            deliveries.keys.forEach { endDelivery($0) }
             endRunTime()
         }
     }
@@ -366,21 +385,41 @@ public final class CourierGateway: @unchecked Sendable {
     private func deliver(
         _ id: UUID, _ continuation: CheckedContinuation<Bool, Never>, within time: Duration
     ) {
-        deliveries[id] = continuation
-        load()
-        startIfEnabled()
-        guard isStarted else { return endDelivery(id) }
         let (s, attoseconds) = time.components
         let ms = min(max(s, 0), 3600) * 1000 + max(attoseconds, 0) / 1_000_000_000_000_000
+        let end = Timestamp.now.monoMs + UInt64(ms)
+        deliveries[id] = Delivery(continuation: continuation, end: end)
+        load()
+        startIfEnabled()
+        guard isStarted, cancelled.remove(id) == nil else { return endDelivery(id) }
         queue.asyncAfter(deadline: .now() + .milliseconds(Int(ms))) { self.endDelivery(id) }
-        if readings?.app != .foreground { runTimeEnd = Timestamp.now.monoMs + UInt64(ms) }
+        if readings?.app != .foreground { runTimeEnd = max(end, runTimeEnd ?? 0) }
         phoneChanged()
         received(.tick)
     }
 
     private func endDelivery(_ id: UUID) {
-        deliveries.removeValue(forKey: id)?
-            .resume(returning: readStatus().storedUplinks == 0)
+        if let delivery = deliveries.removeValue(forKey: id) { finish(delivery) }
+    }
+
+    private func finish(_ delivery: Delivery) {
+        delivery.continuation.resume(returning: isLoaded && readStatus().storedUplinks == 0)
+    }
+
+    /// The system ends the background task of the app. The process can stop as soon as the delivery
+    /// returns, so the core ends its work and saves before that.
+    private func cancelDelivery(_ id: UUID) {
+        guard let delivery = deliveries.removeValue(forKey: id) else {
+            cancelled.insert(id)
+            return
+        }
+        if readings?.app == .background {
+            runTimeEnd = deliveries.values.map(\.end).max() ?? Timestamp.now.monoMs
+            appendPhone()
+            events.append(.tick)
+            work()
+        }
+        finish(delivery)
     }
 }
 

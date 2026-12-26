@@ -99,6 +99,13 @@ struct GatewayTests {
         try await Task.sleep(for: .milliseconds(100))
         task.cancel()
         _ = await task.value
+        // Cancelled before the delivery began.
+        let early = Task {
+            try? await Task.sleep(for: .seconds(100))
+            return await gateway.deliverStored(within: .seconds(3000))
+        }
+        early.cancel()
+        _ = await early.value
         #expect(ContinuousClock.now - start < .seconds(20))
     }
 
@@ -156,6 +163,83 @@ struct GatewayTests {
         // The gateway tries again without a call of the app.
         try await wait("not loaded") { gateway.limits.enabled }
         try await wait("not started") { gateway.status.scanning }
+    }
+
+    /// The file is not readable. A change of the user must not replace it, and it applies later.
+    @Test func changeBeforeTheFileIsReadable() async throws {
+        setup.phone.change(Readings(network: .offline))
+        var first: CourierGateway? = setup.gateway()
+        first?.setLimits {
+            $0.enabled = true
+            $0.minBatteryPercent = 33
+        }
+        setup.send("kept")
+        try await wait("no uplink") { first?.status.storedUplinks == 1 }
+        // The change to the background saves at once.
+        let before = file
+        setup.phone.change(Readings(network: .offline, app: .background))
+        try await wait("no save") { file != before }
+        first = nil
+        try await wait("the gateway did not stop") { setup.central.stops == 1 }
+
+        let path = setup.file.file.path
+        let content = file
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+        let gateway = setup.gateway(central: SimCentral(setup.device))
+        gateway.setLimits { $0.sessionsPerHour = 7 }
+        gateway.setLimits { $0.sessionsPerHour += 1 }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        #expect(file == content)
+        try await wait("the change did not apply") { gateway.limits.sessionsPerHour == 8 }
+        #expect(gateway.limits.enabled && gateway.limits.minBatteryPercent == 33)
+        #expect(gateway.status.storedUplinks == 1)
+        // The app did not call `resume`.
+        try await wait("not started") { gateway.status.state != .off }
+    }
+
+    /// The app deletes the data while the file is not readable.
+    @Test func eraseBeforeTheFileIsReadable() async throws {
+        setup.gateway().setLimits { $0.enabled = true }
+        let path = setup.file.file.path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+        let gateway = setup.gateway(central: SimCentral(setup.device))
+        let since = Timestamp.now.unixS
+        try await Task.sleep(for: .milliseconds(1100))
+        gateway.erase()
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        try await wait("not loaded") { gateway.limits.enabled }
+        #expect(gateway.status.totals.sinceUnixS > since)
+    }
+
+    /// The system ends the background task of the app. The gateway saves and starts nothing more.
+    @Test func cancelledDelivery() async throws {
+        let phone = FakePhone(Readings(network: .unmetered, app: .background))
+        let gateway = setup.gateway(phone: phone, central: SimCentral(setup.device))
+        gateway.setLimits { $0.enabled = true }
+        let long = Task { await gateway.deliverStored(within: .seconds(3000)) }
+        // Without devices the work ends at once.
+        #expect(await long.value)
+        setup.phone.change(Readings(network: .offline))
+        let silent = setup.gateway(central: SimCentral(setup.device), transport: SilentTransport())
+        silent.setLimits { $0.enabled = true }
+        setup.send("cancelled")
+        try await wait("no uplink") { silent.status.storedUplinks == 1 }
+        setup.phone.change(Readings(network: .unmetered, app: .background))
+        let short = Task { await silent.deliverStored(within: .seconds(1000)) }
+        let task = Task { await silent.deliverStored(within: .seconds(3000)) }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(silent.status.forwarding)
+        // The other delivery continues with its own time.
+        task.cancel()
+        #expect(await task.value == false)
+        #expect(silent.status.forwarding)
+        short.cancel()
+        #expect(await short.value == false)
+        #expect(!silent.status.forwarding)
+        let saved = GatewayCore(
+            options: Options(platform: .ios, discovery: .profileL, allowPrivateAddresses: false),
+            saved: file, now: .now)
+        #expect(saved.status(now: .now).storedUplinks == 1)
     }
 
     @Test func fileProperties() throws {
