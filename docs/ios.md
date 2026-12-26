@@ -142,6 +142,28 @@ let gateway = CourierGateway(configuration: configuration)
 not set it in an app for the public: a Bluetooth device could then make the
 phone connect to hosts in its own network.
 
+## Test your app without Bluetooth
+
+With the variable `COURIER_MOBILE_TESTING=1` the product `CourierMobile` has a
+second module, `CourierMobileSimulation`. It has the simulated phone, device
+and server of the tests of this package. Run `scripts/build-apple.sh` and
+`scripts/build-apple.sh testkit` first. A test in a debug build can then carry
+a message through the real gateway:
+
+```swift
+@testable import CourierMobile
+@testable import CourierMobileSimulation
+
+let setup = Setup()
+let gateway = setup.gateway()
+setup.send("one")
+gateway.setLimits { $0.enabled = true }
+// Later: setup.server.received() == [Data("one".utf8)]
+```
+
+The names are internal and can change. Never set the variable for the build of
+an app: the test kit must not be part of an app.
+
 ## Delete the data
 
 `gateway.erase()` deletes stored messages, server names and counters. The

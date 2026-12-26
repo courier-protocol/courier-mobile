@@ -5,18 +5,9 @@ import Foundation
 import Testing
 
 @testable import CourierMobile
+@testable import CourierMobileSimulation
 
 private let service = "11111111-2222-4333-8444-555555555555"
-
-/// The dictionary that CoreBluetooth would give for an advertisement.
-func dictionary(_ a: Advertisement) -> [String: Any] {
-    let data = a.serviceData.map { (CBUUID(string: $0.uuid), $0.data) }
-    return [
-        CBAdvertisementDataServiceUUIDsKey: a.serviceUuids.map(CBUUID.init(string:)),
-        CBAdvertisementDataServiceDataKey: Dictionary(uniqueKeysWithValues: data),
-        CBAdvertisementDataIsConnectable: NSNumber(value: a.connectable),
-    ]
-}
 
 private final class FakePeripheral: Peripheral {
     let peer: String

@@ -8,7 +8,7 @@ scripts/build-apple.sh testkit
 scratch=build/apple/swiftpm
 
 xcrun swift-format lint --strict --recursive --configuration apple/swift-format.json \
-    Package.swift apple/Sources apple/Tests apple/Example/Package.swift apple/Example/Sources
+    Package.swift apple/Sources apple/Simulation apple/Tests apple/Example/Package.swift apple/Example/Sources
 if grep -rnEi 'well-known|cbor|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}' apple/Sources; then
     echo "The adapter contains a part of the protocol." >&2
     exit 1

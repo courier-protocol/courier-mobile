@@ -1529,7 +1529,7 @@ core/                   crate courier-mobile-core
 testkit/                crate courier-mobile-testkit
 bindgen/                crate uniffi-bindgen (command line tool)
 Package.swift           Swift package CourierMobile
-apple/Sources, apple/Tests
+apple/Sources, apple/Simulation, apple/Tests
 android/adapter         Gradle module, plain Kotlin
 android/courier-mobile  Gradle module, Android library
 android/stubcheck       type check without an Android SDK

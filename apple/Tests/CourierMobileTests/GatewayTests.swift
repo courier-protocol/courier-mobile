@@ -4,6 +4,7 @@ import Foundation
 import Testing
 
 @testable import CourierMobile
+@testable import CourierMobileSimulation
 
 /// The gateway with its real queue, timer and file, and a simulated device and server.
 struct GatewayTests {

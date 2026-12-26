@@ -10,7 +10,11 @@ let testing = Context.environment["COURIER_MOBILE_TESTING"] == "1"
 let package = Package(
     name: "courier-mobile",
     platforms: [.iOS(.v16), .macOS(.v13)],
-    products: [.library(name: "CourierMobile", targets: ["CourierMobile"])],
+    products: [
+        .library(
+            name: "CourierMobile",
+            targets: testing ? ["CourierMobile", "CourierMobileSimulation"] : ["CourierMobile"])
+    ],
     targets: [
         .binaryTarget(
             name: "CourierMobileLibrary",
@@ -35,9 +39,14 @@ if testing {
             dependencies: ["CourierMobileCore"],
             path: "build/apple/swift/CourierMobileTestKit",
             linkerSettings: [.linkedFramework("Security"), .linkedFramework("CoreFoundation")]),
+        // The phone, the device and the server of the tests, also for the tests of an app.
+        .target(
+            name: "CourierMobileSimulation",
+            dependencies: ["CourierMobile", "CourierMobileTestKit"],
+            path: "apple/Simulation"),
         .testTarget(
             name: "CourierMobileTests",
-            dependencies: ["CourierMobile", "CourierMobileTestKit"],
+            dependencies: ["CourierMobile", "CourierMobileSimulation"],
             path: "apple/Tests/CourierMobileTests"),
     ]
 }

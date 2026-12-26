@@ -5,6 +5,7 @@ import Network
 import Testing
 
 @testable import CourierMobile
+@testable import CourierMobileSimulation
 
 /// `Network.framework` against an HTTPS server on the loopback interface.
 struct TransportTests {
