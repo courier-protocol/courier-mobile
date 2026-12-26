@@ -192,7 +192,7 @@ class GatewayTest {
     @Test
     fun anExchangeWithoutAResultDoesNotBlockADelivery() = runBlocking<Unit> {
         val silent = object : Transport {
-            override fun exchange(request: HttpRequest, done: (HttpResult) -> Unit) {}
+            override fun exchange(request: HttpRequest, done: (HttpResult, ULong) -> Unit) {}
             override fun networkChanged() {}
             override fun close() {}
         }

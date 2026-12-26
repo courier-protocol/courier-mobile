@@ -7,7 +7,7 @@ use courier_core::frame::{Frame, Segmenter};
 use courier_core::ids::{msg_id, Eid};
 use courier_core::sync::{Consent, Downlink, SyncResponse, UpResult, UpStatus};
 use courier_mobile_core::*;
-use courier_mobile_testkit::START_UNIX_S;
+use courier_mobile_testkit::{received_bytes, START_UNIX_S};
 use std::sync::Arc;
 
 const SERVICE: &str = "c616955a-b6d2-418a-b730-52c9e8818982";
@@ -18,6 +18,7 @@ struct Phone {
     core: Arc<GatewayCore>,
     now: u64,
     file: Option<Vec<u8>>,
+    network: NetworkState,
     /// Requests without an answer.
     http: Vec<(u64, HttpRequest)>,
     requests: usize,
@@ -82,6 +83,7 @@ impl Phone {
             core: GatewayCore::new(options(), None, Self::time(now)),
             now,
             file: None,
+            network: NetworkState::Unmetered,
             http: Vec::new(),
             requests: 0,
             checks: 0,
@@ -107,6 +109,7 @@ impl Phone {
     }
 
     fn network(&mut self, n: NetworkState) {
+        self.network = n;
         self.event(Event::Phone { state: state(n) });
     }
 
@@ -115,7 +118,7 @@ impl Phone {
         self.advance(ms);
         self.http.clear();
         self.core = GatewayCore::new(options(), self.file.clone(), Self::time(self.now));
-        self.network(NetworkState::Unmetered);
+        self.network(self.network);
     }
 
     fn event(&mut self, e: Event) {
@@ -149,7 +152,12 @@ impl Phone {
 
     fn answer(&mut self, f: impl Fn(&HttpRequest) -> HttpResult) {
         for (id, r) in std::mem::take(&mut self.http) {
-            self.event(Event::Http { id, result: f(&r) });
+            let result = f(&r);
+            self.event(Event::Http {
+                id,
+                received_bytes: received_bytes(&result),
+                result,
+            });
         }
     }
 
@@ -405,6 +413,7 @@ fn unknown_and_repeated_results_have_no_effect() {
         p.event(Event::Http {
             id,
             result: result.clone(),
+            received_bytes: 1 << 30,
         });
     }
     assert_eq!(p.status(), before);
@@ -415,7 +424,7 @@ fn unknown_and_repeated_results_have_no_effect() {
 fn response_limit_on_a_metered_network() {
     let mut p = Phone::new(|l| {
         l.metered = true;
-        l.metered_kib_per_day = 100;
+        l.metered_kib_per_day = 130;
     });
     p.network(NetworkState::Metered);
     assert!(p.session(&[entry(0)]));
@@ -425,10 +434,104 @@ fn response_limit_on_a_metered_network() {
     p.message(0, 1, &message(0, 100));
     p.advance(100);
     let max = p.http[0].1.max_response_bytes;
-    assert!((32 * 1024..100 * 1024).contains(&max), "{max}");
-    p.answer(|_| cbor(200, vec![0; 100 * 1024]));
+    assert_eq!(max, 64 * 1024);
+    // A failed exchange counts completely. The rest of the day is too small for another one.
+    p.answer(|_| HttpResult::Failed);
     let s = p.status();
     assert!(!s.forwarding && s.metered_bytes_today > 100 * 1024);
+    assert!(s.metered_bytes_today <= 130 * 1024);
+}
+
+/// Four servers send as many bytes as the adapter lets through, with every form of a result. The
+/// count of the day holds, also if the system starts the app again and again.
+#[test]
+fn a_hostile_server_cannot_exceed_the_limit_of_the_day() {
+    type Answer = fn(&HttpRequest) -> (HttpResult, u32);
+    let answers: [(&str, Answer); 4] = [
+        ("body above the limit", |r| {
+            (HttpResult::Failed, r.max_received_bytes)
+        }),
+        ("bytes around a small body", |r| {
+            (cbor(200, vec![0xa0]), r.max_received_bytes)
+        }),
+        ("overload with a large head", |r| {
+            (cbor(503, vec![]), r.max_received_bytes)
+        }),
+        ("bytes in the handshake", |r| {
+            (HttpResult::NoConnection, r.max_received_bytes)
+        }),
+    ];
+    for relaunch in [false, true] {
+        for (label, answer) in answers {
+            let mut p = Phone::new(|l| l.metered = true);
+            p.network(NetworkState::Metered);
+            let limit = u64::from(p.core.limits().metered_kib_per_day) * 1024;
+            let (mut bytes, mut consents, mut syncs) = (0, 0, 0);
+            // The clock of the test starts at 08:16 UTC.
+            for round in 0..15 * 60 {
+                let name = entry(round % 4);
+                if p.session(&[(name.0, entry(round).1)]) {
+                    p.message(0, 1, &message(round, 1000));
+                    p.advance(150);
+                }
+                for _ in 0..3 {
+                    for (id, r) in std::mem::take(&mut p.http) {
+                        bytes += http1_encode(r.clone()).len() as u64;
+                        let (result, received) = match r.method {
+                            HttpMethod::Get => (consent(&r.host), 4_000),
+                            HttpMethod::Post => answer(&r),
+                        };
+                        consents += usize::from(r.method == HttpMethod::Get);
+                        syncs += usize::from(r.method == HttpMethod::Post);
+                        let received_bytes = u64::from(received);
+                        bytes += received_bytes;
+                        p.event(Event::Http {
+                            id,
+                            result,
+                            received_bytes,
+                        });
+                    }
+                    p.advance(150);
+                }
+                p.end();
+                match relaunch && round % 5 == 0 {
+                    true => p.relaunch(60_000),
+                    false => p.advance(60_000),
+                }
+            }
+            let counted = p.status().metered_bytes_today;
+            assert!(consents >= 4 && syncs >= 5, "{label}: {consents} {syncs}");
+            assert!(bytes <= limit, "{label}, {relaunch}: {bytes} of {limit}");
+            assert!((bytes..=limit).contains(&counted), "{label}: {counted}");
+        }
+    }
+}
+
+/// Several exchanges at the same time share the limit.
+#[test]
+fn exchanges_at_the_same_time_reserve_their_bytes() {
+    let mut p = Phone::new(|l| {
+        l.metered = true;
+        l.metered_kib_per_day = 200;
+    });
+    p.network(NetworkState::Metered);
+    let entries: Vec<_> = (0..8).map(entry).collect();
+    assert!(p.session(&entries));
+    p.advance(100);
+    let most = |p: &Phone| -> u64 {
+        let bytes = |(_, r): &(u64, HttpRequest)| {
+            http1_encode(r.clone()).len() as u64 + u64::from(r.max_received_bytes)
+        };
+        p.http.iter().map(bytes).sum()
+    };
+    assert!(p.http.len() > 1, "{}", p.http.len());
+    assert!(most(&p) <= 200 * 1024, "{}", most(&p));
+    assert!(p.status().metered_bytes_today >= most(&p));
+    // The session goes on: the reserved bytes come back.
+    assert!(p.status().forwarding && p.status().open_sessions == 1);
+    p.answer(|r| consent(&r.host));
+    let used = p.status().metered_bytes_today;
+    assert!((8_000..100 * 1024).contains(&used), "{used}");
 }
 
 /// Random frames after a valid `info`, with relaunches and answers of a server.

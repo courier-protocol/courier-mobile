@@ -238,8 +238,8 @@ public class CourierGateway @CourierPlatformApi constructor(
                     radio.connect(action.peer, action.serviceUuid, action.characteristicUuid)
                 is Action.Write -> radio.write(action.peer, action.frame)
                 is Action.Disconnect -> radio.disconnect(action.peer)
-                is Action.Http -> transport.exchange(action.request) { result ->
-                    queue.post { send(Event.Http(action.id, result)) }
+                is Action.Http -> transport.exchange(action.request) { result, received ->
+                    queue.post { send(Event.Http(action.id, result, received)) }
                 }
             }
         }

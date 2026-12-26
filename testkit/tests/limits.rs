@@ -200,10 +200,10 @@ fn metered_network() {
     w.phone(|p| p.network = NetworkState::Unmetered);
     assert!(w.run_until(30 * MINUTE, |w| w.answered(0, b"x")));
     assert_eq!(w.status().metered_bytes_today, 0);
-    // The user permits 20 KiB.
+    // The user permits 200 KiB.
     w.limits(|l| {
         l.metered = true;
-        l.metered_kib_per_day = 20;
+        l.metered_kib_per_day = 200;
     });
     w.phone(|p| p.network = NetworkState::Metered);
     let mut sent = 0;
@@ -211,10 +211,11 @@ fn metered_network() {
         w.uplink(0, format!("m{sent}").as_bytes());
         w.run(3 * MINUTE);
         sent += 1;
-        assert!(sent < 20);
+        assert!(sent < 60);
     }
     let used = w.status().metered_bytes_today;
-    assert!((20 * 1024..40 * 1024).contains(&used), "{used}");
+    // The largest answer of one more exchange does not fit.
+    assert!((130 * 1024..=200 * 1024).contains(&used), "{used}");
     let requests = w.requests();
     // A relaunch does not give a new allowance.
     w.run(15_000);
@@ -366,6 +367,7 @@ fn late_result_after_erase_has_no_effect() {
     w.event(Event::Http {
         id: ids[0],
         result: HttpResult::Failed,
+        received_bytes: 0,
     });
     assert_eq!(w.status(), before);
 }

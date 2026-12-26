@@ -59,6 +59,7 @@ fn consent_request() -> HttpRequest {
         headers: vec![],
         body: vec![],
         max_response_bytes: 4096,
+        max_received_bytes: 65_536,
         timeout_ms: 10_000,
     }
 }
@@ -80,6 +81,8 @@ fn modes_of_the_server() {
     assert_eq!(status(serve(NAME, ServerMode::Redirect)), Some(302));
     assert_eq!(serve(NAME, ServerMode::LargeBody), HttpResult::Failed);
     assert_eq!(serve(NAME, ServerMode::Tls12), HttpResult::NoConnection);
+    assert_eq!(status(serve(NAME, ServerMode::SmallRecords)), Some(200));
+    assert_eq!(serve(NAME, ServerMode::EndlessInterim), HttpResult::Failed);
     let other = serve("other.example.com", ServerMode::Courier);
     assert_eq!(other, HttpResult::NoConnection);
 }
@@ -152,7 +155,11 @@ fn uplink_over_https() {
                 Action::Http { id, request } => {
                     let result = exchange(&https, &request);
                     exchanges += 1;
-                    events.push_back(Event::Http { id, result });
+                    events.push_back(Event::Http {
+                        id,
+                        received_bytes: received_bytes(&result),
+                        result,
+                    });
                 }
                 Action::Scan { .. } | Action::Save { .. } => {}
             }

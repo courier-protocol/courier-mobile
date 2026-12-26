@@ -49,7 +49,10 @@ var peer: String?
             peer = nil
         case .http(let id, let request):
             precondition(!http1Encode(request: request).isEmpty)
-            events.append(.http(id: id, result: server.exchange(nowMs: now, request: request)))
+            events.append(
+                .http(
+                    id: id, result: server.exchange(nowMs: now, request: request),
+                    receivedBytes: 4000))
         case .save(let state):
             file = state
         case .scan:

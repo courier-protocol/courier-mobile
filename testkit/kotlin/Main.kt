@@ -42,7 +42,7 @@ class Run {
                     device.disconnected(now)
                     peer = null
                 }
-                is Action.Http -> events.add(Event.Http(a.id, server.exchange(now, a.request)))
+                is Action.Http -> events.add(Event.Http(a.id, server.exchange(now, a.request), 4000uL))
                 is Action.Save -> file = a.state
                 is Action.Scan -> {}
             }

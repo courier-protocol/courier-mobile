@@ -10,7 +10,7 @@ import Testing
 struct TransportTests {
     private let request = HttpRequest(
         host: serverName, method: .get, path: "/", headers: [], body: Data(),
-        maxResponseBytes: 4096, timeoutMs: 10_000)
+        maxResponseBytes: 4096, maxReceivedBytes: 38_144, timeoutMs: 10_000)
 
     private func server(_ mode: ServerMode = .courier, certificate: String = serverName)
         -> TlsServer
@@ -29,6 +29,13 @@ struct TransportTests {
         return TLSTransport(c)
     }
 
+    private func result(_ t: TLSTransport, _ request: HttpRequest? = nil, metered: Bool = true)
+        async
+        -> HttpResult
+    {
+        await t.exchange(request ?? self.request, metered: metered).0
+    }
+
     private func status(_ result: HttpResult) -> UInt16? {
         if case .response(let status, _, _, _) = result { status } else { nil }
     }
@@ -36,11 +43,11 @@ struct TransportTests {
     @Test func responses() async {
         let s = server()
         let good = transport(port: s.port(), anchors: [s.caCertificate()])
-        #expect(status(await good.exchange(request, metered: true)) == 404)
+        #expect(status(await result(good)) == 404)
         // The transport does not follow a redirect.
         let redirect = server(.redirect)
         let t = transport(port: redirect.port(), anchors: [redirect.caCertificate()])
-        #expect(status(await t.exchange(request, metered: false)) == 302)
+        #expect(status(await result(t, metered: false)) == 302)
     }
 
     /// The device, the radio with its fake, the core and the real transport.
@@ -58,24 +65,52 @@ struct TransportTests {
     @Test func wrongServers() async {
         let name = server(certificate: "other.example.com")
         #expect(
-            await transport(port: name.port(), anchors: [name.caCertificate()])
-                .exchange(request, metered: true) == .noConnection)
+            await result(transport(port: name.port(), anchors: [name.caCertificate()]))
+                == .noConnection)
         let ca = server()
         #expect(
-            await transport(port: ca.port()).exchange(request, metered: true) == .noConnection)
+            await result(transport(port: ca.port())) == .noConnection)
         #expect(
-            await transport(port: ca.port(), anchors: [name.caCertificate()])
-                .exchange(request, metered: true) == .noConnection)
+            await result(transport(port: ca.port(), anchors: [name.caCertificate()]))
+                == .noConnection)
         let old = server(.tls12)
         #expect(
-            await transport(port: old.port(), anchors: [old.caCertificate()])
-                .exchange(request, metered: true) == .noConnection)
+            await result(transport(port: old.port(), anchors: [old.caCertificate()]))
+                == .noConnection)
     }
 
     @Test func largeBody() async {
         let s = server(.largeBody)
         let t = transport(port: s.port(), anchors: [s.caCertificate()])
-        #expect(await t.exchange(request, metered: true) == .failed)
+        #expect(await result(t) == .failed)
+    }
+
+    /// The transport counts the bytes below TLS and stops at the limit. The answers are small or
+    /// have no end for a count above TLS.
+    @Test func receivedBytes() async {
+        for (mode, expected) in [
+            (ServerMode.courier, nil), (.smallRecords, HttpResult.failed),
+            (.endlessInterim, .failed), (.largeHandshake, .noConnection),
+        ] {
+            let s = server(mode)
+            let t = transport(port: s.port(), anchors: [s.caCertificate()])
+            let (result, received) = await t.exchange(request, metered: true)
+            #expect(received <= UInt64(request.maxReceivedBytes), "\(mode)")
+            if let expected {
+                #expect(result == expected, "\(mode)")
+                #expect(received > 16_000, "\(mode): \(received)")
+            } else {
+                #expect(status(result) == 404)
+                #expect((800..<4000).contains(received), "\(received)")
+            }
+        }
+        // With a higher limit the bytes of all records count.
+        let s = server(.smallRecords)
+        var large = request
+        large.maxReceivedBytes = 1 << 20
+        let (result, received) = await transport(port: s.port(), anchors: [s.caCertificate()])
+            .exchange(large, metered: true)
+        #expect(status(result) == 200 && received > 80_000, "\(received)")
     }
 
     @Test func addresses() async {
@@ -83,21 +118,21 @@ struct TransportTests {
         let ca = [s.caCertificate()]
         // The filter refuses a loopback address, fixed or resolved, and a text that is no address.
         #expect(
-            await transport(port: s.port(), anchors: ca, allowPrivate: false)
-                .exchange(request, metered: true) == .noConnection)
+            await result(transport(port: s.port(), anchors: ca, allowPrivate: false))
+                == .noConnection)
         #expect(
-            await transport(port: s.port(), ips: ["localhost"], anchors: ca)
-                .exchange(request, metered: true) == .noConnection)
+            await result(transport(port: s.port(), ips: ["localhost"], anchors: ca))
+                == .noConnection)
         var local = request
         local.host = "localhost"
         #expect(
-            await transport(port: s.port(), anchors: ca, allowPrivate: false)
-                .exchange(local, metered: true) == .noConnection)
+            await result(transport(port: s.port(), anchors: ca, allowPrivate: false), local)
+                == .noConnection)
         // The server does not listen on IPv6. The second address is used.
         #expect(
             status(
-                await transport(port: s.port(), ips: ["::1", "127.0.0.1"], anchors: ca)
-                    .exchange(request, metered: true)) == 404)
+                await result(transport(port: s.port(), ips: ["::1", "127.0.0.1"], anchors: ca)))
+                == 404)
         let own = ownPrefixes()
         #expect(own?.contains("127.0.0.1/8") == true && own?.contains("::1/128") == true)
     }
@@ -111,7 +146,7 @@ struct TransportTests {
         short.timeoutMs = 2000
         let start = ContinuousClock.now
         let t = transport(port: try #require(silent.port))
-        #expect(await t.exchange(short, metered: true) == .noConnection)
+        #expect(await result(t, short) == .noConnection)
         #expect(ContinuousClock.now - start < .seconds(8))
         #expect(silent.received.range(of: Data(serverName.utf8)) != nil)
     }

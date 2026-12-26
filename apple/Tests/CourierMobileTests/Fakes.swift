@@ -69,9 +69,9 @@ final class SimTransport: Transport, @unchecked Sendable {
 
     init(_ server: SimServer) { self.server = server }
 
-    func exchange(_ request: HttpRequest, metered: Bool) async -> HttpResult {
+    func exchange(_ request: HttpRequest, metered: Bool) async -> (HttpResult, received: UInt64) {
         lock.withLock { _requests += 1 }
-        return server.exchange(nowMs: Timestamp.now.monoMs, request: request)
+        return (server.exchange(nowMs: Timestamp.now.monoMs, request: request), 4000)
     }
 }
 

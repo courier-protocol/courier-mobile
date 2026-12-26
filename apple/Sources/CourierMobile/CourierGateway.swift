@@ -307,14 +307,17 @@ public final class CourierGateway: @unchecked Sendable {
     }
 
     private func exchange(_ id: UInt64, _ request: HttpRequest) {
-        let metered = core.limits().metered
+        // The core counts the bytes only if the network is metered now.
+        let metered = core.limits().metered && readings?.network == .metered
         Task(priority: .utility) { [transport, weak self] in
-            let result = await transport.exchange(request, metered: metered)
+            let (result, received) = await transport.exchange(request, metered: metered)
             guard let self else { return }
             self.queue.async {
                 // Without a network a failed connection says nothing about the server.
                 let offline = result == .noConnection && self.readings?.network == .offline
-                self.received(.http(id: id, result: offline ? .offline : result))
+                self.received(
+                    .http(
+                        id: id, result: offline ? .offline : result, receivedBytes: received))
             }
         }
     }

@@ -258,7 +258,14 @@ fn random_events() {
                         body: (0..next(30)).map(|_| next(256) as u8).collect(),
                     },
                 };
-                c.handle(t(clock), Event::Http { id, result })
+                c.handle(
+                    t(clock),
+                    Event::Http {
+                        id,
+                        result,
+                        received_bytes: next(100_000),
+                    },
+                )
             }
             30..=32 => {
                 let background = next(3) == 0;

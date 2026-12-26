@@ -428,7 +428,12 @@ impl World {
             }
             Ev::Reply(process, id, result) => {
                 if process == self.process && self.core.is_some() {
-                    self.event(Event::Http { id, result });
+                    let received_bytes = received_bytes(&result);
+                    self.event(Event::Http {
+                        id,
+                        result,
+                        received_bytes,
+                    });
                 }
             }
             Ev::Restart => self.start(),
@@ -452,6 +457,14 @@ impl World {
     /// The device verified a response to this uplink.
     pub fn answered(&self, dev: usize, payload: &[u8]) -> bool {
         !self.devices[dev].responses(payload.to_vec()).is_empty()
+    }
+}
+
+/// A usual size on the wire: the handshake with the certificates, the head and the body.
+pub fn received_bytes(result: &HttpResult) -> u64 {
+    match result {
+        HttpResult::Response { body, .. } => 4_000 + body.len() as u64,
+        _ => 0,
     }
 }
 

@@ -28,6 +28,7 @@ import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -84,7 +85,9 @@ public class OkHttpTransport(
         return OkHttpClient.Builder()
             .sslSocketFactory(tls.socketFactory, trust)
             .connectionSpecs(listOf(spec))
-            .connectionPool(ConnectionPool())
+            // One connection for each exchange, so its bytes belong to this exchange.
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
             .proxy(Proxy.NO_PROXY)
             .followRedirects(false)
             .followSslRedirects(false)
@@ -112,12 +115,13 @@ public class OkHttpTransport(
         }
     }
 
-    override fun exchange(request: HttpRequest, done: (HttpResult) -> Unit) {
+    override fun exchange(request: HttpRequest, done: (HttpResult, ULong) -> Unit) {
         val address = url(request)
         if (address == null) {
-            done(HttpResult.NoConnection)
+            done(HttpResult.NoConnection, 0uL)
             return
         }
+        val meter = Meter(request.maxReceivedBytes.toLong())
         var sent = false
         val call = try {
             val body = when (request.method) {
@@ -135,11 +139,12 @@ public class OkHttpTransport(
                         sent = true
                     }
                 })
+                .socketFactory(MeteredSocketFactory(meter))
                 .dns(dns)
                 .build()
                 .newCall(builder.build())
         } catch (_: IllegalArgumentException) {
-            done(HttpResult.NoConnection)
+            done(HttpResult.NoConnection, 0uL)
             return
         }
         call.enqueue(object : Callback {
@@ -150,11 +155,14 @@ public class OkHttpTransport(
                         !online() -> HttpResult.Offline
                         else -> HttpResult.NoConnection
                     },
+                    meter.count.toULong(),
                 )
             }
 
             override fun onResponse(call: Call, response: Response) {
-                done(read(response, request.maxResponseBytes.toLong()))
+                val result = read(response, request.maxResponseBytes.toLong())
+                // At the limit the connection ended. A body without a length then looks complete.
+                done(if (meter.isFull) HttpResult.Failed else result, meter.count.toULong())
             }
         })
     }

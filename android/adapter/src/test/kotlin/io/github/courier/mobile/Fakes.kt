@@ -167,8 +167,8 @@ class SimRadio(private val queue: SerialQueue, private val device: SimDevice?) :
 class SimTransport(private val server: SimServer) : Transport {
     var networkChanges = 0
 
-    override fun exchange(request: HttpRequest, done: (HttpResult) -> Unit) {
-        done(server.exchange(monoMs(), request))
+    override fun exchange(request: HttpRequest, done: (HttpResult, ULong) -> Unit) {
+        done(server.exchange(monoMs(), request), 4000uL)
     }
 
     override fun networkChanged() {

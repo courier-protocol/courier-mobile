@@ -15,7 +15,7 @@ mod world;
 pub use device::{Advertisement, DeviceOutput, SimDevice};
 pub use server::{pair, SimServer};
 pub use tls::{ServerMode, TlsServer};
-pub use world::{World, NAME, START_UNIX_S};
+pub use world::{received_bytes, World, NAME, START_UNIX_S};
 
 uniffi::setup_scaffolding!();
 // The library of the test kit contains the interface of the core.

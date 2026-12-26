@@ -45,8 +45,9 @@ pub struct Limits {
     pub background: bool,
     /// The gateway may use a metered network. Default false.
     pub metered: bool,
-    /// Largest number of KiB per day (UTC) on metered networks. Default 1024. The count is an
-    /// estimate.
+    /// Largest number of KiB per day (UTC) on metered networks. Default 1024. An exchange starts
+    /// only if its largest possible answer fits into the rest of the day. That needs 70 KiB and
+    /// the request, so a smaller value permits no exchange.
     pub metered_kib_per_day: u32,
     /// The gateway works only while the phone charges. Default false.
     pub only_while_charging: bool,
@@ -121,6 +122,9 @@ pub enum Event {
     Http {
         id: u64,
         result: HttpResult,
+        /// Bytes that all connections of this exchange received, with TLS and also after a
+        /// failure. The data counter for metered networks uses it.
+        received_bytes: u64,
     },
     /// Position from the app, or `None` if no position is available. Without effect if the user
     /// did not allow location.
@@ -252,7 +256,11 @@ pub struct HttpRequest {
     pub path: String,
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
+    /// Largest body of the response.
     pub max_response_bytes: u32,
+    /// The adapter ends the exchange with `Failed` before its connections received more bytes
+    /// than this, with TLS. No byte that a server sends is outside of this limit.
+    pub max_received_bytes: u32,
     pub timeout_ms: u32,
 }
 
@@ -296,7 +304,8 @@ pub struct Status {
     pub stored_bytes: u32,
     /// Server names with a valid consent check.
     pub servers: u32,
-    /// Estimate of the bytes on metered networks since 00:00 UTC.
+    /// Bytes on metered networks since 00:00 UTC. While an exchange runs, the largest possible
+    /// answer counts. The bytes that the phone sends for DNS, TLS and TCP are an estimate.
     pub metered_bytes_today: u64,
     pub totals: Totals,
 }
@@ -335,8 +344,9 @@ pub struct Totals {
     pub downlinks_received: u64,
     pub requests: u64,
     pub failed_requests: u64,
-    /// HTTP bytes without TLS. Estimates for the headers of responses.
+    /// HTTP bytes of the requests, without TLS.
     pub bytes_sent: u64,
+    /// Bytes that the connections received, with TLS.
     pub bytes_received: u64,
     pub last_sync_unix_s: Option<u64>,
 }

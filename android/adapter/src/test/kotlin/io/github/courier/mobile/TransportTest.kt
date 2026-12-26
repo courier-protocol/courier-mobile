@@ -36,7 +36,7 @@ class TransportTest {
         servers.forEach { it.close() }
     }
 
-    private fun get(host: String = NAME, path: String = PATH, max: UInt = 4096u) =
+    private fun get(host: String = NAME, path: String = PATH, max: UInt = 4096u, maxReceived: UInt = 38_144u) =
         HttpRequest(
             host,
             HttpMethod.GET,
@@ -44,6 +44,7 @@ class TransportTest {
             listOf(Header("Accept", "text/plain")),
             byteArrayOf(),
             max,
+            maxReceived,
             10_000u,
         )
 
@@ -54,7 +55,17 @@ class TransportTest {
         allowPrivate: Boolean = true,
         online: Boolean = true,
         request: HttpRequest = get(),
-    ): HttpResult {
+    ): HttpResult = measured(mode, certificate, trusted, allowPrivate, online, request).first
+
+    /** The result and the received bytes. */
+    private fun measured(
+        mode: ServerMode = ServerMode.COURIER,
+        certificate: String = NAME,
+        trusted: Boolean = true,
+        allowPrivate: Boolean = true,
+        online: Boolean = true,
+        request: HttpRequest = get(),
+    ): Pair<HttpResult, Long> {
         val server = TlsServer(courier, certificate, mode).also(servers::add)
         val configuration = Configuration(
             additionalTrustAnchors = if (trusted) listOf(server.caCertificate()) else emptyList(),
@@ -68,8 +79,8 @@ class TransportTest {
         // The loopback interface counts as an own network, so the test gives no own prefix.
         val transport = OkHttpTransport(configuration, { online }, { emptyList() }, observer)
         transports.add(transport)
-        val result = CompletableFuture<HttpResult>()
-        transport.exchange(request) { result.complete(it) }
+        val result = CompletableFuture<Pair<HttpResult, Long>>()
+        transport.exchange(request) { r, received -> result.complete(r to received.toLong()) }
         return result.get(20, TimeUnit.SECONDS)
     }
 
@@ -113,8 +124,34 @@ class TransportTest {
         val transport = transports.single()
         transport.networkChanged()
         val result = CompletableFuture<HttpResult>()
-        transport.exchange(get()) { result.complete(it) }
+        transport.exchange(get()) { r, _ -> result.complete(r) }
         assertIs<HttpResult.Response>(result.get(20, TimeUnit.SECONDS))
+    }
+
+    /**
+     * The transport counts the bytes below TLS and stops at the limit. The answers are small or
+     * have no end for a count above TLS.
+     */
+    @Test
+    fun theLimitCountsAllBytesOfTheConnection() {
+        val max = get().maxReceivedBytes.toLong()
+        val (normal, few) = measured()
+        assertIs<HttpResult.Response>(normal)
+        assertTrue(few in 800..4000, "$few")
+        for ((mode, expected) in listOf(
+            ServerMode.SMALL_RECORDS to HttpResult.Failed,
+            ServerMode.ENDLESS_INTERIM to HttpResult.Failed,
+            ServerMode.LARGE_HANDSHAKE to HttpResult.NoConnection,
+        )) {
+            val (result, received) = measured(mode = mode)
+            assertEquals(expected, result, "$mode")
+            assertTrue(received in 16_000..max, "$mode: $received")
+        }
+        // With a higher limit the bytes of all records count.
+        val large = get(maxReceived = 1u shl 20)
+        val (result, received) = measured(mode = ServerMode.SMALL_RECORDS, request = large)
+        assertEquals(200u.toUShort(), assertIs<HttpResult.Response>(result).status)
+        assertTrue(received > 80_000, "$received")
     }
 
     @Test

@@ -4,8 +4,9 @@ import Network
 
 /// Runs the HTTP exchanges of the core.
 protocol Transport: Sendable {
-    /// One exchange. `metered` is false if the user does not permit mobile data.
-    func exchange(_ request: HttpRequest, metered: Bool) async -> HttpResult
+    /// One exchange, and the bytes that its connections received, with TLS. `metered` is false if the
+    /// exchange must not use mobile data.
+    func exchange(_ request: HttpRequest, metered: Bool) async -> (HttpResult, received: UInt64)
 }
 
 /// One TLS 1.3 connection for each exchange.
@@ -26,10 +27,10 @@ struct TLSTransport: Transport {
         allowPrivateAddresses = configuration.allowPrivateAddresses
     }
 
-    func exchange(_ request: HttpRequest, metered: Bool) async -> HttpResult {
+    func exchange(_ request: HttpRequest, metered: Bool) async -> (HttpResult, received: UInt64) {
         await withCheckedContinuation { continuation in
             Exchange(request, metered: metered, transport: self) {
-                continuation.resume(returning: $0)
+                continuation.resume(returning: ($0, $1))
             }
             .start()
         }
@@ -60,19 +61,21 @@ private final class Exchange: @unchecked Sendable {
     private let request: HttpRequest
     private let metered: Bool
     private let transport: TLSTransport
-    private var completion: ((HttpResult) -> Void)?
+    private let meter: Meter
+    private var completion: ((HttpResult, UInt64) -> Void)?
     private var endpoints: [NWEndpoint] = []
     private var connection: NWConnection?
     private var received = Data()
 
     init(
         _ request: HttpRequest, metered: Bool, transport: TLSTransport,
-        completion: @escaping @Sendable (HttpResult) -> Void
+        completion: @escaping @Sendable (HttpResult, UInt64) -> Void
     ) {
         self.request = request
         self.metered = metered
         self.transport = transport
         self.completion = completion
+        meter = Meter(limit: Int(request.maxReceivedBytes))
     }
 
     func start() {
@@ -95,7 +98,7 @@ private final class Exchange: @unchecked Sendable {
         guard let completion else { return }
         self.completion = nil
         close()
-        completion(result)
+        completion(result, UInt64(meter.count))
     }
 
     private func close() {
@@ -114,6 +117,8 @@ private final class Exchange: @unchecked Sendable {
             switch state {
             case .ready:
                 send(connection)
+            case _ where meter.isFull:
+                finish(.noConnection)
             case .waiting(.tls), .failed(.tls):
                 // The server answered, but it is not the right one.
                 finish(.noConnection)
@@ -176,13 +181,89 @@ private final class Exchange: @unchecked Sendable {
 
         let tcp = NWProtocolTCP.Options()
         tcp.connectionTimeout = 10
-        let parameters = NWParameters(tls: tls, tcp: tcp)
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        // From top to bottom: TLS, the meter, TCP.
+        parameters.defaultProtocolStack.applicationProtocols = [tls, WireMeter.options(meter)]
         // A proxy would resolve or connect on its own.
         parameters.preferNoProxies = true
         // The network can change between the decision of the core and the connection.
         parameters.prohibitExpensivePaths = !metered
         parameters.prohibitConstrainedPaths = !metered
         return parameters
+    }
+}
+
+/// Bytes that the connections of one exchange received, and their limit.
+private final class Meter: @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var received = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    var count: Int { lock.withLock { received } }
+    var isFull: Bool { count >= limit }
+
+    /// Counts up to `wanted` bytes and returns how many of them the limit permits.
+    func take(_ wanted: Int) -> Int {
+        lock.withLock {
+            let n = min(wanted, limit - received)
+            received += n
+            return n
+        }
+    }
+}
+
+/// Passes the bytes between TLS and TCP on and counts the received ones. A count above TLS would
+/// miss the handshake and the padding, which a server can make as large as it wants.
+private final class WireMeter: NWProtocolFramerImplementation {
+    static let label = "courier-meter"
+    static let definition = NWProtocolFramer.Definition(implementation: WireMeter.self)
+
+    static func options(_ meter: Meter) -> NWProtocolFramer.Options {
+        let options = NWProtocolFramer.Options(definition: definition)
+        options["meter"] = meter
+        return options
+    }
+
+    private let meter: Meter?
+
+    init(framer: NWProtocolFramer.Instance) { meter = framer.options["meter"] as? Meter }
+
+    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { .ready }
+    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+    func wakeup(framer: NWProtocolFramer.Instance) {}
+    func cleanup(framer: NWProtocolFramer.Instance) {}
+
+    func handleInput(framer: NWProtocolFramer.Instance) -> Int {
+        while true {
+            var available = 0
+            var isComplete = false
+            let parsed = framer.parseInput(minimumIncompleteLength: 1, maximumLength: 65_536) {
+                available = $0?.count ?? 0
+                isComplete = $1
+                return 0
+            }
+            guard parsed, available > 0 || isComplete else { return 0 }
+            let length = meter?.take(available) ?? 0
+            guard length == available else {
+                framer.markFailed(error: .posix(.EMSGSIZE))
+                return 0
+            }
+            let message = NWProtocolFramer.Message(instance: framer)
+            guard
+                framer.deliverInputNoCopy(
+                    length: length, message: message, isComplete: isComplete),
+                length > 0
+            else { return 0 }
+        }
+    }
+
+    func handleOutput(
+        framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int,
+        isComplete: Bool
+    ) {
+        try? framer.writeOutputNoCopy(length: messageLength)
     }
 }
 

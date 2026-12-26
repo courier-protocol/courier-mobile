@@ -20,6 +20,7 @@ public struct HttpRequest: Equatable, Hashable
     public var headers: [Header]
     public var body: Data
     public var maxResponseBytes: UInt32
+    public var maxReceivedBytes: UInt32
     public var timeoutMs: UInt32
 public struct FfiConverterTypeHttpRequest: FfiConverterRustBuffer
 public func FfiConverterTypeHttpRequest_lift(_ buf: RustBuffer) throws -> HttpRequest
@@ -142,7 +143,7 @@ public enum Event: Equatable, Hashable
     case frame(peer: String, data: Data)
     case writesDone(peer: String)
     case disconnected(peer: String)
-    case http(id: UInt64, result: HttpResult)
+    case http(id: UInt64, result: HttpResult,receivedBytes: UInt64)
     case position(position: Position?)
 public struct FfiConverterTypeEvent: FfiConverterRustBuffer
 public func FfiConverterTypeEvent_lift(_ buf: RustBuffer) throws -> Event

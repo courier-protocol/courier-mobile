@@ -10,18 +10,26 @@ const CBOR: &str = "application/cbor";
 const CONSENT_MAX: u32 = 4096;
 /// Largest body of a sync response.
 pub(crate) const SYNC_MAX: u32 = 256 * 1024;
-/// Largest head of a response, and largest trailer section.
-const HEAD_MAX: usize = 16 * 1024;
+/// Largest head of a response, and largest trailer section. Usual servers send less than 1 KiB.
+const HEAD_MAX: usize = 8 * 1024;
 const HEADERS_MAX: usize = 64;
-/// Largest number of bytes around the body: heads, interim responses, chunk sizes, trailers.
-const AROUND_BODY_MAX: usize = 64 * 1024;
-/// Estimate for the status line and the headers of a response, for the counters.
-const RESPONSE_HEAD: u64 = 200;
+/// Largest number of bytes around the body: heads, interim responses, chunk sizes, trailers. A body
+/// of 256 KiB in chunks of 512 bytes has 4 KiB of chunk sizes.
+const AROUND_BODY_MAX: usize = 16 * 1024;
+/// Largest number of bytes for the TLS handshake of a server with its certificates, and for
+/// session tickets. Usual certificate chains have 2 to 6 KiB.
+const TLS_MAX: u32 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Consent,
     Sync,
+}
+
+/// Largest number of bytes on the wire for a response with a body of at most `body` bytes. A TLS
+/// record has 22 bytes around its content, so a server can use records of 352 bytes or more.
+pub(crate) const fn received_max(body: u32) -> u32 {
+    body + AROUND_BODY_MAX as u32 + TLS_MAX + (body + AROUND_BODY_MAX as u32) / 16
 }
 
 /// `None`: the request does not exist in this version (blob transfer).
@@ -58,6 +66,7 @@ pub(crate) fn request(r: &NetRequest, timeout_ms: u32) -> Option<(Kind, HttpRequ
         headers,
         body,
         max_response_bytes: max,
+        max_received_bytes: received_max(max),
         timeout_ms,
     };
     Some((kind, request))
@@ -107,15 +116,9 @@ pub(crate) fn result(kind: Kind, max: u32, r: HttpResult) -> NetResult {
     }
 }
 
-/// Bytes of a request and of a response for the counters.
+/// Bytes of a request for the counters.
 pub(crate) fn request_bytes(r: &HttpRequest) -> u64 {
     encode(r).len() as u64
-}
-pub(crate) fn response_bytes(r: &HttpResult) -> u64 {
-    match r {
-        HttpResult::Response { body, .. } => RESPONSE_HEAD + body.len() as u64,
-        _ => 0,
-    }
 }
 
 /// Empty if a text of the request has a control character or a space where HTTP does not permit
@@ -178,7 +181,7 @@ pub(crate) fn decode(received: &[u8], closed: bool, max_body: u32) -> Http1Decod
 /// `Ok(None)`: more bytes are necessary.
 fn response(mut b: &[u8], closed: bool, max: usize) -> Result<Option<HttpResult>, Bad> {
     // A server must not make the phone collect bytes without an end.
-    if b.len() > AROUND_BODY_MAX.saturating_add(max.saturating_mul(2)) {
+    if b.len() > AROUND_BODY_MAX.saturating_add(max) {
         return Err(Bad);
     }
     let head = loop {
@@ -506,6 +509,32 @@ mod tests {
         ] {
             assert_eq!(done(b.as_bytes(), false), BAD);
         }
+    }
+
+    /// Chunk sizes and extensions cannot fill more than the bytes around the body.
+    #[test]
+    fn http1_size_on_the_wire() {
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let padded = |chunks: usize| {
+            let chunk = format!("1;{}\r\na\r\n", "x".repeat(1000));
+            [head, &chunk.repeat(chunks), "0\r\n\r\n"].concat()
+        };
+        assert_eq!(done(padded(15).as_bytes(), false).unwrap().0, 200);
+        assert_eq!(done(padded(17).as_bytes(), false), BAD);
+        let small = head.to_owned() + "200\r\n";
+        assert_eq!(done(small.as_bytes(), false), BAD);
+        // The largest body in small chunks.
+        let max = SYNC_MAX as usize;
+        let chunk = format!("200\r\n{}\r\n", "a".repeat(512));
+        let all = head.to_owned() + &chunk.repeat(max / 512) + "0\r\n\r\n";
+        let Http1Decoded::Done {
+            result: HttpResult::Response { body, .. },
+        } = decode(all.as_bytes(), false, SYNC_MAX)
+        else {
+            panic!("refused")
+        };
+        assert_eq!(body.len(), max);
+        assert!(all.len() < received_max(SYNC_MAX) as usize);
     }
 
     #[test]

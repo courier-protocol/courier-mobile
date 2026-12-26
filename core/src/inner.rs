@@ -32,10 +32,17 @@ const LAST_REQUEST: Duration = Duration::from_secs(3);
 const LAST_SAVE: Duration = Duration::from_secs(2);
 const HTTP_MARGIN: Duration = Duration::from_secs(1);
 
-/// Estimate for TCP and TLS of one connection.
-const CONNECTION_BYTES: u64 = 6 * 1024;
-/// Smallest limit for a response body when the data limit of the day is almost used up.
-const METERED_RESPONSE_MIN: u64 = 32 * 1024;
+/// Estimate for what one connection sends in addition to the request: DNS, TLS, and the packets of
+/// TCP. The adapter measures what a connection receives.
+const CONNECTION_BYTES: u64 = 3 * 1024;
+/// Largest body of a sync response on a metered network. A failed exchange counts completely, so
+/// this is smaller than on other networks.
+const METERED_SYNC_MAX: u32 = 64 * 1024;
+/// The same if the rest of the day is small. A response with the default downlink budget of 16 KiB
+/// in messages of the largest size, with 98 tags each, has 29 KiB.
+const METERED_SYNC_MIN: u32 = 32 * 1024;
+/// Without this rest of the day the gateway is offline on a metered network.
+const METERED_REST_MIN: u64 = CONNECTION_BYTES + http::received_max(METERED_SYNC_MIN) as u64;
 const DAY_S: u64 = 86_400;
 
 /// SplitMix64. The state machine selects among waiting names with it. This needs no cryptographic
@@ -78,7 +85,12 @@ struct Exchange {
     name: ServerName,
     uplinks: u64,
     max: u32,
-    metered: bool,
+    /// Bytes that count in any case: the request and the estimate for the connection.
+    sent: u64,
+    /// Bytes that the data counter holds for this exchange, and their day. 0 on a network that is
+    /// not metered.
+    reserved: u64,
+    day: u64,
     deadline: Instant,
 }
 
@@ -313,7 +325,11 @@ impl Inner {
                     self.feed(GwEvent::Disconnected { conn }, &mut out);
                 }
             }
-            Event::Http { id, result } => self.on_http(id, result, &mut out),
+            Event::Http {
+                id,
+                result,
+                received_bytes,
+            } => self.on_http(id, result, received_bytes, &mut out),
             Event::Position { position } => {
                 self.position = position
                     .filter(|_| self.limits.location != LocationUse::Off)
@@ -521,7 +537,7 @@ impl Inner {
         if self.limits.enabled
             && self.limits.metered
             && self.phone.network == NetworkState::Metered
-            && self.metered_left() == 0
+            && self.metered_rest() < METERED_REST_MIN
         {
             let rest = DAY_S - self.unix_s % DAY_S;
             add(Some(now.plus(Duration::from_secs(rest))));
@@ -589,6 +605,30 @@ impl Inner {
         (u64::from(self.limits.metered_kib_per_day) * 1024).saturating_sub(self.metered_bytes)
     }
 
+    /// The rest of the day if the running exchanges give back everything. An exchange that runs must
+    /// not switch the gateway to offline, because that ends the session that waits for it.
+    fn metered_rest(&self) -> u64 {
+        let running = self
+            .exchanges
+            .values()
+            .filter(|x| x.day == self.metered_day);
+        self.metered_left() + running.map(|x| x.reserved).sum::<u64>()
+    }
+
+    /// Lowers the limits of `http` so that its largest answer fits into the rest of the day. Returns
+    /// the bytes to reserve. `None`: the exchange must not start.
+    fn fit_metered(&self, kind: Kind, http: &mut HttpRequest, sent: u64) -> Option<u64> {
+        let sizes: &[u32] = match kind {
+            Kind::Consent => &[http.max_response_bytes],
+            Kind::Sync => &[METERED_SYNC_MAX, METERED_SYNC_MIN],
+        };
+        let need = |body: &u32| sent + u64::from(http::received_max(*body));
+        let body = *sizes.iter().find(|b| need(b) <= self.metered_left())?;
+        http.max_response_bytes = body;
+        http.max_received_bytes = http::received_max(body);
+        Some(need(&body))
+    }
+
     fn may_send(&self) -> bool {
         self.limits.enabled
             && self.power_pause().is_none()
@@ -596,7 +636,9 @@ impl Inner {
             && match self.phone.network {
                 NetworkState::Offline => false,
                 NetworkState::Unmetered => true,
-                NetworkState::Metered => self.limits.metered && self.metered_left() > 0,
+                NetworkState::Metered => {
+                    self.limits.metered && self.metered_rest() >= METERED_REST_MIN
+                }
             }
     }
 
@@ -808,6 +850,20 @@ impl Inner {
         out: &mut Vec<Action>,
     ) -> Option<(RequestId, NetResult)> {
         let refuse = |e| Some((request, Err(e)));
+        let left = self.before_suspend(HTTP_MARGIN).map(|t| t.since(self.now));
+        let timeout = left.map_or(HTTP_TIMEOUT, |t| t.min(HTTP_TIMEOUT));
+        let Some((kind, mut http)) = http::request(&net, timeout.0 as u32) else {
+            return refuse(NetError::Failed);
+        };
+        let bytes = http::request_bytes(&http);
+        let sent = bytes + CONNECTION_BYTES;
+        let reserved = match self.phone.network {
+            NetworkState::Metered => match self.fit_metered(kind, &mut http, sent) {
+                Some(n) => n,
+                None => return refuse(NetError::Offline),
+            },
+            _ => 0,
+        };
         let (name, uplinks) = match &net {
             NetRequest::Consent { name } => {
                 let checks = self.exchanges.values().filter(|x| x.kind == Kind::Consent);
@@ -823,22 +879,13 @@ impl Inner {
                 return refuse(NetError::Failed)
             }
         };
-        let left = self.before_suspend(HTTP_MARGIN).map(|t| t.since(self.now));
-        let timeout = left.map_or(HTTP_TIMEOUT, |t| t.min(HTTP_TIMEOUT));
-        let Some((kind, mut http)) = http::request(&net, timeout.0 as u32) else {
-            return refuse(NetError::Failed);
-        };
-        let metered = self.phone.network == NetworkState::Metered;
-        let bytes = http::request_bytes(&http);
         self.totals.requests += 1;
         self.totals.bytes_sent += bytes;
-        if metered {
-            self.metered_bytes += bytes + CONNECTION_BYTES;
-            let most = self.metered_left().max(METERED_RESPONSE_MIN);
-            let most = u32::try_from(most).unwrap_or(u32::MAX);
-            http.max_response_bytes = http.max_response_bytes.min(most);
-            // The count of the day must survive the end of the process.
+        if reserved > 0 {
+            self.metered_bytes += reserved;
+            // The save comes before the request, so the count survives the end of the process.
             self.mark_dirty();
+            self.save_now = true;
         }
         self.next_exchange += 1;
         self.exchanges.insert(
@@ -849,7 +896,9 @@ impl Inner {
                 name,
                 uplinks,
                 max: http.max_response_bytes,
-                metered,
+                sent,
+                reserved,
+                day: self.metered_day,
                 deadline: self.now.plus(HTTP_LOST),
             },
         );
@@ -860,14 +909,26 @@ impl Inner {
         None
     }
 
-    fn on_http(&mut self, id: u64, result: HttpResult, out: &mut Vec<Action>) {
+    fn on_http(&mut self, id: u64, result: HttpResult, received: u64, out: &mut Vec<Action>) {
         let Some(x) = self.exchanges.remove(&id) else {
             return;
         };
-        let bytes = http::response_bytes(&result);
-        self.totals.bytes_received += bytes;
-        if x.metered {
-            self.metered_bytes += bytes;
+        // The core does not rely on the adapter for the lower bound.
+        let received = match &result {
+            HttpResult::Response { body, .. } => received.max(body.len() as u64),
+            _ => received,
+        };
+        self.totals.bytes_received += received;
+        if x.reserved > 0 {
+            // At 00:00 UTC the count started again, without the reserved bytes.
+            if x.day == self.metered_day {
+                self.metered_bytes = self.metered_bytes.saturating_sub(x.reserved);
+            }
+            let used = x.sent + received;
+            self.metered_bytes += match result {
+                HttpResult::Failed => used.max(x.reserved),
+                _ => used,
+            };
             self.mark_dirty();
         }
         let result = http::result(x.kind, x.max, result);

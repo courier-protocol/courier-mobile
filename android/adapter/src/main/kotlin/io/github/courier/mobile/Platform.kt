@@ -71,8 +71,11 @@ public interface Radio {
 /** HTTPS. */
 @CourierPlatformApi
 public interface Transport {
-    /** One exchange. `done` is called once, on any thread. */
-    public fun exchange(request: HttpRequest, done: (HttpResult) -> Unit)
+    /**
+     * One exchange. `done` is called once, on any thread, with the bytes that all connections of
+     * the exchange received, with TLS.
+     */
+    public fun exchange(request: HttpRequest, done: (HttpResult, ULong) -> Unit)
 
     /** Connections and TLS sessions of the old network must not be used again. */
     public fun networkChanged()
