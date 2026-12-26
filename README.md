@@ -39,7 +39,7 @@ cannot read these messages.
 
 ## Use in an iOS app
 
-IOS, with `NSBluetoothAlwaysUsageDescription` in `Info.plist`:
+The app must have `NSBluetoothAlwaysUsageDescription` in `Info.plist`.
 
 ```swift
 import CourierMobile
