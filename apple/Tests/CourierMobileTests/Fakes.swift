@@ -219,3 +219,27 @@ struct Setup {
         !device.responses(payload: Data(text.utf8)).isEmpty
     }
 }
+
+/// A core after an error in `status`.
+final class FaultyCore: GatewayCoreProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ticks = 0
+    var ticks: Int { lock.withLock { _ticks } }
+    private let none = Step(actions: [], wakeAtMonoMs: nil, statusChanged: false, idle: true)
+
+    func erase(now: Timestamp) -> Step { none }
+    func handle(now: Timestamp, event: Event) -> Step {
+        if event == .tick { lock.withLock { _ticks += 1 } }
+        return none
+    }
+    func limits() -> Limits { defaultLimits() }
+    func setLimits(now: Timestamp, limits: Limits) -> Step { none }
+    func status(now: Timestamp) -> Status {
+        let real = GatewayCore(
+            options: Options(platform: .ios, discovery: .profileL, allowPrivateAddresses: false),
+            saved: nil, now: now)
+        var status = real.status(now: now)
+        status.state = .fault
+        return status
+    }
+}

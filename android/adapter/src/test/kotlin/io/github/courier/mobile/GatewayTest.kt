@@ -3,11 +3,18 @@
 package io.github.courier.mobile
 
 import io.github.courier.mobile.core.AppState
+import io.github.courier.mobile.core.Event
+import io.github.courier.mobile.core.GatewayCore
+import io.github.courier.mobile.core.GatewayCoreInterface
 import io.github.courier.mobile.core.HttpRequest
 import io.github.courier.mobile.core.HttpResult
 import io.github.courier.mobile.core.NetworkState
+import io.github.courier.mobile.core.Options
 import io.github.courier.mobile.core.PauseReason
 import io.github.courier.mobile.core.RunState
+import io.github.courier.mobile.core.Status
+import io.github.courier.mobile.core.Step
+import io.github.courier.mobile.core.Timestamp
 import io.github.courier.mobile.testkit.ServerMode
 import io.github.courier.mobile.testkit.SimDevice
 import io.github.courier.mobile.testkit.SimServer
@@ -49,11 +56,13 @@ class GatewayTest {
         device: SimDevice? = this.device,
         transport: Transport = SimTransport(server),
         configuration: Configuration = Configuration(),
+        makeCore: (Options, ByteArray?, Timestamp) -> GatewayCoreInterface = ::GatewayCore,
     ): Phone {
         val queue = ThreadQueue().also(queues::add)
         val radio = SimRadio(queue, device)
         val sensors = FakeSensors(state)
-        val parts = PlatformParts(queue, clock, radio, transport, FileStore(directory), sensors)
+        val store = FileStore(directory)
+        val parts = PlatformParts(queue, clock, radio, transport, store, sensors, makeCore)
         val gateway = CourierGateway(configuration, parts).also(open::add)
         return Phone(gateway, queue, radio, sensors)
     }
@@ -187,6 +196,31 @@ class GatewayTest {
         p.gateway.erase()
         assertTrue(p.gateway.limits.enabled)
         await("empty cache") { p.gateway.status.value.storedUplinks == 0u }
+    }
+
+    /** The core stops after an error in `status`. The gateway fetches the actions for it at once. */
+    @Test
+    fun anErrorInTheStatusStopsTheWork() {
+        var ticks = 0
+        var fault = false
+        val core = { options: Options, saved: ByteArray?, now: Timestamp ->
+            val real = GatewayCore(options, saved, now)
+            object : GatewayCoreInterface by real {
+                override fun handle(now: Timestamp, event: Event): Step {
+                    if (fault && event == Event.Tick) ticks++
+                    return real.handle(now, event)
+                }
+
+                override fun status(now: Timestamp): Status = real.status(now).let {
+                    if (fault) it.copy(state = RunState.FAULT) else it
+                }
+            }
+        }
+        val p = process(device = null, makeCore = core)
+        p.queue.sync { fault = true }
+        p.gateway.setLimits { it.copy(enabled = true) }
+        await("a call that returns a step") { p.queue.sync { ticks } == 1 }
+        assertEquals(RunState.FAULT, p.gateway.status.value.state)
     }
 
     @Test

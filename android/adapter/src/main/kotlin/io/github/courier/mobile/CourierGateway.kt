@@ -7,13 +7,14 @@ import io.github.courier.mobile.core.AppState
 import io.github.courier.mobile.core.BluetoothState
 import io.github.courier.mobile.core.DiscoveryFormat
 import io.github.courier.mobile.core.Event
-import io.github.courier.mobile.core.GatewayCore
+import io.github.courier.mobile.core.GatewayCoreInterface
 import io.github.courier.mobile.core.Limits
 import io.github.courier.mobile.core.LocationUse
 import io.github.courier.mobile.core.Options
 import io.github.courier.mobile.core.PhoneState
 import io.github.courier.mobile.core.Platform
 import io.github.courier.mobile.core.Position
+import io.github.courier.mobile.core.RunState
 import io.github.courier.mobile.core.Status
 import io.github.courier.mobile.core.Step
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,7 +42,7 @@ public class CourierGateway @CourierPlatformApi constructor(
     private val store = parts.store
     private val sensors = parts.sensors
 
-    private val core: GatewayCore
+    private val core: GatewayCoreInterface
     private val statusFlow: MutableStateFlow<Status>
 
     // All fields below belong to the queue.
@@ -55,6 +56,7 @@ public class CourierGateway @CourierPlatformApi constructor(
     private var sent: PhoneState? = null
     private var position: Position? = null
     private var idle = true
+    private var faultHandled = false
     private val deliveries = mutableListOf<Delivery>()
 
     private class Delivery(val deadlineMs: Long, val done: (Boolean) -> Unit) {
@@ -68,7 +70,7 @@ public class CourierGateway @CourierPlatformApi constructor(
             configuration.allowPrivateAddresses,
         )
         val (newCore, status) = queue.sync {
-            val c = GatewayCore(options, store.read(), clock.now())
+            val c = parts.makeCore(options, store.read(), clock.now())
             c to c.status(clock.now())
         }
         core = newCore
@@ -248,13 +250,23 @@ public class CourierGateway @CourierPlatformApi constructor(
             queue.schedule((at.toLong() - now()).coerceAtLeast(0)) { send(Event.Tick) }
         }
         idle = step.idle
-        if (step.statusChanged) statusFlow.value = core.status(clock.now())
+        if (step.statusChanged) statusFlow.value = readStatus()
+    }
+
+    private fun readStatus(): Status {
+        val status = core.status(clock.now())
+        if (status.state == RunState.FAULT && !faultHandled) {
+            faultHandled = true
+            // The next step has the actions that stop the scan and the connections.
+            queue.post { send(Event.Tick) }
+        }
+        return status
     }
 
     private fun finish(delivery: Delivery) {
         if (!deliveries.remove(delivery)) return
         delivery.cancel()
-        delivery.done(core.status(clock.now()).storedUplinks == 0u)
+        delivery.done(readStatus().storedUplinks == 0u)
         // Without a delivery there is no budget.
         sendPhone()
     }

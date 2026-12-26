@@ -51,7 +51,10 @@ public final class CourierGateway: @unchecked Sendable {
     private let phone: any Phone
     private let timer: any DispatchSourceTimer
 
-    private var core: GatewayCore
+    /// Creates the core. The tests use another one.
+    typealias MakeCore = @Sendable (Options, Data?, Timestamp) -> any GatewayCoreProtocol
+    private let makeCore: MakeCore
+    private var core: any GatewayCoreProtocol
     /// The core has the content of the file. Before that, the gateway does not write the file.
     private var isLoaded = false
     private var isStarted = false
@@ -59,6 +62,7 @@ public final class CourierGateway: @unchecked Sendable {
     private var events: [Event] = []
     private var isWorking = false
     private var isIdle = true
+    private var isFaultHandled = false
 
     private var bluetooth = BluetoothState.off
     /// `nil` until the sensors reported.
@@ -78,7 +82,8 @@ public final class CourierGateway: @unchecked Sendable {
 
     init(
         configuration: Configuration, file: StateFile, central: any Central,
-        transport: any Transport, phone: any Phone
+        transport: any Transport, phone: any Phone,
+        makeCore: @escaping MakeCore = { GatewayCore(options: $0, saved: $1, now: $2) }
     ) {
         options = Options(
             platform: .ios, discovery: .profileL,
@@ -87,7 +92,8 @@ public final class CourierGateway: @unchecked Sendable {
         self.central = central
         self.transport = transport
         self.phone = phone
-        core = GatewayCore(options: options, saved: nil, now: .now)
+        self.makeCore = makeCore
+        core = makeCore(options, nil, .now)
         timer = DispatchSource.makeTimerSource(queue: queue)
         queue.setSpecific(key: isOnQueue, value: true)
         timer.setEventHandler { [weak self] in self?.received(.tick) }
@@ -142,7 +148,7 @@ public final class CourierGateway: @unchecked Sendable {
     }
 
     /// Status and counters.
-    public var status: Status { onQueue { core.status(now: .now) } }
+    public var status: Status { onQueue { readStatus() } }
 
     /// The present status, and each change of it. Every call gives a new stream. A slow reader gets
     /// the newest status only.
@@ -155,7 +161,7 @@ public final class CourierGateway: @unchecked Sendable {
             }
             queue.async {
                 self.watchers[id] = stream
-                stream.yield(self.core.status(now: .now))
+                stream.yield(self.readStatus())
             }
         }
     }
@@ -189,6 +195,16 @@ public final class CourierGateway: @unchecked Sendable {
         DispatchQueue.getSpecific(key: isOnQueue) == true ? body() : queue.sync(execute: body)
     }
 
+    private func readStatus() -> Status {
+        let status = core.status(now: .now)
+        if status.state == .fault, !isFaultHandled {
+            isFaultHandled = true
+            // The next step has the actions that stop the scan and the connections.
+            queue.async { self.received(.tick) }
+        }
+        return status
+    }
+
     // MARK: Start
 
     /// The file is not readable before the first unlock after a restart of the phone. The gateway
@@ -197,7 +213,7 @@ public final class CourierGateway: @unchecked Sendable {
         guard !isLoaded else { return }
         do {
             let saved = try file.read()
-            core = GatewayCore(options: options, saved: saved, now: .now)
+            core = makeCore(options, saved, .now)
             isLoaded = true
         } catch {
             log.error("The state file is not readable")
@@ -301,7 +317,7 @@ public final class CourierGateway: @unchecked Sendable {
             timer.schedule(deadline: .distantFuture)
         }
         if step.statusChanged, !watchers.isEmpty {
-            let status = core.status(now: .now)
+            let status = readStatus()
             for watcher in watchers.values { watcher.yield(status) }
         }
     }
@@ -364,7 +380,7 @@ public final class CourierGateway: @unchecked Sendable {
 
     private func endDelivery(_ id: UUID) {
         deliveries.removeValue(forKey: id)?
-            .resume(returning: core.status(now: .now).storedUplinks == 0)
+            .resume(returning: readStatus().storedUplinks == 0)
     }
 }
 

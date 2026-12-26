@@ -151,6 +151,8 @@ pub(crate) struct Inner {
     shown: Option<Shown>,
 
     fault: bool,
+    /// The step after a panic in a call that returns no step.
+    pub unsent_stop: Option<Step>,
     #[cfg(test)]
     pub panic_next: bool,
 }
@@ -230,6 +232,7 @@ impl Inner {
             changed: false,
             shown: None,
             fault: false,
+            unsent_stop: None,
             #[cfg(test)]
             panic_next: false,
         }
@@ -399,6 +402,8 @@ impl Inner {
         if self.fault {
             return self.fault_status();
         }
+        #[cfg(test)]
+        assert!(!self.panic_next, "panic of a test");
         let s = self.gateway.snapshot(self.now.max(Instant(now.mono_ms)));
         let bytes = s.uplinks.iter().map(|u| u.msg.len()).sum::<usize>()
             + s.downlinks.iter().map(|d| d.msg.len()).sum::<usize>();

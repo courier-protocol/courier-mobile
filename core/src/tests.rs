@@ -115,6 +115,33 @@ fn a_panic_ends_in_the_state_fault() {
     assert_eq!(c.limits(), default_limits());
 }
 
+/// `status` returns no actions. The next call returns the ones that stop the work, whatever it is.
+#[test]
+fn a_panic_in_status_stops_the_scan_and_the_connections() {
+    type Call = fn(&GatewayCore) -> Step;
+    let calls: [Call; 4] = [
+        |c| c.handle(t(3), Event::Tick),
+        |c| c.handle(t(3), seen(2, true)),
+        |c| c.set_limits(t(3), default_limits()),
+        |c| c.erase(t(3)),
+    ];
+    for call in calls {
+        let c = running();
+        assert_eq!(connects(&c.handle(t(1), seen(1, true))), ["peer-1"]);
+        c.lock().panic_next = true;
+        assert_eq!(silent(|| c.status(t(2))).state, RunState::Fault);
+        assert_eq!(c.status(t(2)).state, RunState::Fault);
+        let step = call(&c);
+        let peer = "peer-1".to_string();
+        assert_eq!(
+            step.actions[..2],
+            [Action::Scan { plan: None }, Action::Disconnect { peer }]
+        );
+        assert!(step.status_changed);
+        assert_eq!(c.handle(t(4), Event::Tick).actions, []);
+    }
+}
+
 /// A format that Profile L does not have: two UUIDs in the list of service UUIDs, one per state,
 /// and a payload under another UUID. The interface needs no change for it.
 struct TwoUuids;

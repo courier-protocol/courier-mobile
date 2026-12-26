@@ -2,8 +2,11 @@ package io.github.courier.mobile
 
 import io.github.courier.mobile.core.Action
 import io.github.courier.mobile.core.Event
+import io.github.courier.mobile.core.GatewayCore
+import io.github.courier.mobile.core.GatewayCoreInterface
 import io.github.courier.mobile.core.HttpRequest
 import io.github.courier.mobile.core.HttpResult
+import io.github.courier.mobile.core.Options
 import io.github.courier.mobile.core.PhoneState
 import io.github.courier.mobile.core.ScanPlan
 import io.github.courier.mobile.core.Timestamp
@@ -118,4 +121,6 @@ public class PlatformParts(
     public val transport: Transport,
     public val store: Store,
     public val sensors: Sensors,
+    /** Creates the core. The tests use another one. */
+    public val makeCore: (Options, ByteArray?, Timestamp) -> GatewayCoreInterface = ::GatewayCore,
 )

@@ -46,10 +46,15 @@ impl GatewayCore {
     /// its work. UniFFI would stop the process of the app instead.
     fn step(&self, f: impl FnOnce(&mut Inner) -> Step) -> Step {
         let mut inner = self.lock();
-        match catch_unwind(AssertUnwindSafe(|| f(&mut inner))) {
+        let mut step = match catch_unwind(AssertUnwindSafe(|| f(&mut inner))) {
             Ok(step) => step,
             Err(_) => inner.stop_after_panic(),
+        };
+        if let Some(mut stop) = inner.unsent_stop.take() {
+            stop.actions.append(&mut step.actions);
+            step = stop;
         }
+        step
     }
 }
 
@@ -88,10 +93,14 @@ impl GatewayCore {
     }
 
     /// Status and counters for a user interface.
+    ///
+    /// After an internal error the state is `Fault`, and the next call that returns a step has the
+    /// actions that stop the work. The adapter sends `Event::Tick` when it sees this state.
     pub fn status(&self, now: Timestamp) -> Status {
         let mut inner = self.lock();
         catch_unwind(AssertUnwindSafe(|| inner.status(now))).unwrap_or_else(|_| {
-            inner.stop_after_panic();
+            let stop = inner.stop_after_panic();
+            inner.unsent_stop = Some(stop);
             inner.fault_status()
         })
     }

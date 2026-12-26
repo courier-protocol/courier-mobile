@@ -131,6 +131,17 @@ struct GatewayTests {
         #expect(setup.phone.begun == setup.phone.ended)
     }
 
+    /// The core stops after an error in `status`. The gateway fetches the actions for it at once.
+    @Test func errorInTheStatus() async throws {
+        let core = FaultyCore()
+        let gateway = CourierGateway(
+            configuration: .init(), file: setup.file, central: setup.central,
+            transport: setup.transport, phone: setup.phone, makeCore: { _, _, _ in core })
+        #expect(gateway.status.state == .fault)
+        try await wait("no call that returns a step") { core.ticks == 1 }
+        #expect(gateway.status.state == .fault && core.ticks == 1)
+    }
+
     @Test func fileThatIsNotReadableYet() async throws {
         setup.gateway().setLimits { $0.enabled = true }
         let path = setup.file.file.path
