@@ -1,4 +1,5 @@
 import CourierMobileCore
+import CourierMobileTestKit
 import Foundation
 import Testing
 
@@ -49,30 +50,34 @@ struct SilentTransport: Transport {
     }
 }
 
-/// The core, with a save before the first frames to a device. The real core does this in the
-/// background with a discovery format that this version does not have on iOS.
+/// The real core. `prepare` runs before the gateway executes the first step that saves and writes
+/// to a device: the step with the first ACK. It returns the number of frames before this step.
 final class SavingCore: GatewayCoreProtocol, @unchecked Sendable {
     private let core: GatewayCore
     // On the queue of the gateway only.
-    private let prepare: () -> Void
+    private let prepare: () -> Int
     private let lock = NSLock()
     private var _eventsAfterTheSave: [Event] = []
     private var isSaved = false
+    private var _writesBefore = -1
+    var writesBefore: Int { lock.withLock { _writesBefore } }
     var eventsAfterTheSave: [Event] { lock.withLock { _eventsAfterTheSave } }
 
-    init(_ core: GatewayCore, prepare: @escaping () -> Void) {
+    init(_ core: GatewayCore, prepare: @escaping () -> Int) {
         self.core = core
         self.prepare = prepare
     }
 
     func handle(now: Timestamp, event: Event) -> Step {
         lock.withLock { if isSaved { _eventsAfterTheSave.append(event) } }
-        var step = core.handle(now: now, event: event)
+        let step = core.handle(now: now, event: event)
         let hasWrite = step.actions.contains { if case .write = $0 { true } else { false } }
-        if hasWrite, !isSaved {
-            prepare()
-            lock.withLock { isSaved = true }
-            step.actions.insert(.save(state: Data([1])), at: 0)
+        if case .save = step.actions.first, hasWrite, !isSaved {
+            let writes = prepare()
+            lock.withLock {
+                isSaved = true
+                _writesBefore = writes
+            }
         }
         return step
     }
@@ -82,6 +87,22 @@ final class SavingCore: GatewayCoreProtocol, @unchecked Sendable {
         core.setLimits(now: now, limits: limits)
     }
     func status(now: Timestamp) -> Status { core.status(now: now) }
+}
+
+/// The consent check passes. A sync fails after the largest number of bytes.
+final class GreedyTransport: Transport, @unchecked Sendable {
+    private let server: SimServer
+    private let lock = NSLock()
+    private var _requests = 0
+    var requests: Int { lock.withLock { _requests } }
+
+    init(_ server: SimServer) { self.server = server }
+
+    func exchange(_ request: HttpRequest, metered: Bool) async -> (HttpResult, received: UInt64) {
+        lock.withLock { _requests += 1 }
+        guard request.method == .get else { return (.failed, UInt64(request.maxReceivedBytes)) }
+        return (server.exchange(nowMs: Timestamp.now.monoMs, request: request), 4000)
+    }
 }
 
 /// Keeps the core that the gateway created last.

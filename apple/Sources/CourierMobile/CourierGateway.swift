@@ -311,25 +311,33 @@ public final class CourierGateway: @unchecked Sendable {
     }
 
     private func execute(_ step: Step) {
+        // After a failed save the file has neither the message of an ACK, nor the connection and the
+        // request that the limits count.
         var isSaved = true
+        var notSent: [Event] = []
         for action in step.actions {
             switch action {
             case .scan(let plan):
                 radio?.scan(plan)
             case .connect(let peer, let service, let characteristic):
-                radio?.connect(peer, service: service, characteristic: characteristic)
+                if isSaved {
+                    radio?.connect(peer, service: service, characteristic: characteristic)
+                }
             case .write(let peer, let frame):
-                // An ACK says that the phone keeps the message.
                 if isSaved { radio?.write(frame, to: peer) }
             case .disconnect(let peer):
                 radio?.disconnect(peer)
             case .http(let id, let request):
-                exchange(id, request)
+                if isSaved {
+                    exchange(id, request)
+                } else {
+                    notSent.append(.http(id: id, result: .offline, receivedBytes: 0))
+                }
             case .save(let state):
                 isSaved = save(state)
             }
         }
-        if !isSaved { events.insert(.saveFailed, at: 0) }
+        if !isSaved { events.insert(contentsOf: [.saveFailed] + notSent, at: 0) }
         isIdle = step.idle
         let now = Timestamp.now.monoMs
         if let wake = step.wakeAtMonoMs {

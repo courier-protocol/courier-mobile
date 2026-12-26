@@ -60,10 +60,7 @@ struct GatewayTests {
         try await wait("no uplink") { gateway?.status.storedUplinks == 1 }
         #expect(setup.transport.requests == 0)
         #expect(await gateway?.deliverStored(within: .milliseconds(300)) == false)
-        // The change to the background saves at once.
-        let before = file
-        setup.phone.change(Readings(network: .metered, app: .background))
-        try await wait("no save") { file != before }
+        // The file has the message since its ACK. The process ends without a further save.
         gateway = nil
         try await wait("the gateway did not stop") { setup.central.stops == 1 }
 
@@ -176,10 +173,6 @@ struct GatewayTests {
         }
         setup.send("kept")
         try await wait("no uplink") { first?.status.storedUplinks == 1 }
-        // The change to the background saves at once.
-        let before = file
-        setup.phone.change(Readings(network: .offline, app: .background))
-        try await wait("no save") { file != before }
         first = nil
         try await wait("the gateway did not stop") { setup.central.stops == 1 }
 
@@ -243,13 +236,20 @@ struct GatewayTests {
         #expect(saved.status(now: .now).storedUplinks == 1)
     }
 
-    /// A device must not get an ACK if the phone could not store its message.
+    private func protect(_ mode: Int) {
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: mode], ofItemAtPath: setup.file.directory.path)
+    }
+
+    /// A device must not get an ACK if the phone could not store its message. The app is open.
     @Test func noFrameAfterAFailedSave() async throws {
-        let directory = setup.file.directory.path
-        let protect: @Sendable (Int) -> Void = {
-            try? FileManager.default.setAttributes([.posixPermissions: $0], ofItemAtPath: directory)
+        let central = setup.central
+        let cores = Cores { core in
+            SavingCore(core) {
+                protect(0o500)
+                return central.writes
+            }
         }
-        let cores = Cores { core in SavingCore(core) { protect(0o500) } }
         let gateway = CourierGateway(
             configuration: .init(), file: setup.file, central: setup.central,
             transport: setup.transport, phone: setup.phone, makeCore: cores.make)
@@ -257,11 +257,48 @@ struct GatewayTests {
         setup.send("not stored")
         try await wait("no pause") { gateway.status.pause == .storage }
         #expect(cores.last?.eventsAfterTheSave.first == .saveFailed)
-        #expect(setup.central.writes == 0 && gateway.status.openSessions == 0)
+        let writes = cores.last?.writesBefore
+        #expect(central.writes == writes && gateway.status.openSessions == 0)
         protect(0o700)
         // The gateway tries again after 10 s. The device waits before it connects again.
         try await wait("not running again") { gateway.status.state == .running }
-        #expect(setup.central.writes == 0)
+        #expect(central.writes == writes)
+    }
+
+    /// The storage is full, the network is metered, and the app starts again and again. A request
+    /// would not be in the count of the day.
+    @Test func noMobileDataWithoutTheCount() async throws {
+        setup.phone.change(Readings(network: .offline))
+        var first: CourierGateway? = setup.gateway()
+        first?.setLimits {
+            $0.enabled = true
+            $0.metered = true
+        }
+        setup.send("one")
+        try await wait("no uplink") { first?.status.storedUplinks == 1 }
+        first = nil
+        try await wait("the gateway did not stop") { setup.central.stops == 1 }
+        protect(0o500)
+        let transport = GreedyTransport(setup.server)
+        for _ in 0..<3 {
+            let central = SimCentral(setup.device)
+            var gateway: CourierGateway? = setup.gateway(
+                phone: FakePhone(Readings(network: .metered)), central: central,
+                transport: transport)
+            #expect(gateway?.status.storedUplinks == 1)
+            gateway?.resume()
+            try await wait("no pause") { gateway?.status.pause == .storage }
+            #expect(gateway?.status.forwarding == false)
+            gateway = nil
+            try await wait("the gateway did not stop") { central.stops == 1 }
+        }
+        #expect(transport.requests == 0)
+        protect(0o700)
+        let gateway = setup.gateway(
+            phone: FakePhone(Readings(network: .metered)), central: SimCentral(setup.device),
+            transport: transport)
+        gateway.resume()
+        try await wait("no request") { transport.requests >= 1 }
     }
 
     @Test func fileProperties() throws {
