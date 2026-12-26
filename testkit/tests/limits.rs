@@ -86,7 +86,7 @@ fn every_reason_to_pause() {
     type P = fn(&mut PhoneState);
     type L = fn(&mut Limits);
     let none: L = |_| {};
-    let cases: [(PauseReason, P, L, P, bool); 8] = [
+    let cases: [(PauseReason, P, L, P, bool); 7] = [
         (
             PauseReason::BluetoothOff,
             |p| p.bluetooth = BluetoothState::Off,
@@ -133,14 +133,6 @@ fn every_reason_to_pause() {
             PauseReason::Background,
             |p| p.app = AppState::Background,
             none,
-            |p| p.app = AppState::Foreground,
-            true,
-        ),
-        // The user permits the background, but the discovery format has no plan for iOS.
-        (
-            PauseReason::Background,
-            |p| p.app = AppState::Background,
-            |l| l.background = true,
             |p| p.app = AppState::Foreground,
             true,
         ),

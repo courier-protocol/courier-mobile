@@ -86,6 +86,14 @@ final class Radio {
         central.connect(peripheral)
     }
 
+    /// Without duplicates the system reports a peripheral once for each scan. A new scan reports it
+    /// again if it still has a message.
+    private func scanAgain() {
+        if state == .ready, let plan, !plan.duplicates {
+            central.scan(serviceUuids: plan.serviceUuids, duplicates: false)
+        }
+    }
+
     func write(_ frame: Data, to peer: String) {
         guard let link = links[peer], link.isOpen else { return }
         link.writes.append(frame)
@@ -95,6 +103,7 @@ final class Radio {
     func disconnect(_ peer: String) {
         guard let link = links.removeValue(forKey: peer) else { return }
         central.cancel(link.peripheral)
+        scanAgain()
     }
 
     // MARK: Events of the central
@@ -151,6 +160,7 @@ final class Radio {
     func ended(_ peer: String) {
         guard let link = links.removeValue(forKey: peer) else { return }
         report(link.isOpen ? .disconnected(peer: peer) : .connectFailed(peer: peer))
+        scanAgain()
     }
 
     private func sendWrites(_ link: Link) {

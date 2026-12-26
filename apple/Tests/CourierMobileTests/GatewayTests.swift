@@ -136,6 +136,36 @@ struct GatewayTests {
         #expect(setup.phone.begun == setup.phone.ended)
     }
 
+    /// With the permission of the user the gateway also scans in the background.
+    @Test func scanInTheBackground() async throws {
+        let gateway = setup.gateway()
+        gateway.setLimits {
+            $0.enabled = true
+            $0.background = true
+        }
+        try await wait("not running") { gateway.status.scanning }
+        setup.phone.change(runTime: 20_000, Readings(network: .unmetered, app: .background))
+        try await wait("no end") { setup.phone.ended >= 1 }
+        #expect(gateway.status.pause == nil && gateway.status.scanning)
+    }
+
+    /// The first run time in the background is over, and the system names no limit for the next one.
+    /// The old end must not stop the connections.
+    @Test func runTimeWithoutALimitAfterAnOldOne() async throws {
+        let gateway = setup.gateway()
+        gateway.setLimits {
+            $0.enabled = true
+            $0.background = true
+        }
+        try await wait("not running") { gateway.status.scanning }
+        setup.phone.change(runTime: 500, Readings(network: .unmetered, app: .background))
+        try await wait("no end") { setup.phone.ended >= 1 }
+        try await Task.sleep(for: .milliseconds(600))
+        setup.phone.changeRunTime(nil)
+        setup.send("later")
+        try await wait("no response", seconds: 10) { setup.hasResponse(to: "later") }
+    }
+
     /// The core stops after an error in `status`. The gateway fetches the actions for it at once.
     @Test func errorInTheStatus() async throws {
         let core = FaultyCore()

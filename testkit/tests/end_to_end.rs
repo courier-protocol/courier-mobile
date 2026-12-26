@@ -101,6 +101,42 @@ fn background(w: &mut World) {
     });
 }
 
+/// A locked iPhone: the system reports a device only by its list of service UUIDs, once per address,
+/// and gives a short run time. A process that the system started again works in the same way.
+#[test]
+fn locked_iphone_carries_uplinks() {
+    let mut w = World::running();
+    w.limits(|l| l.background = true);
+    w.uplink(0, b"first");
+    assert!(w.run_until(5 * MINUTE, |w| w.answered(0, b"first")));
+    w.run(2 * MINUTE);
+    for (payload, relaunch) in [(b"locked", false), (b"killed", true)] {
+        w.phone(|p| {
+            p.app = AppState::Background;
+            p.run_time_left_ms = Some(25_000);
+        });
+        if relaunch {
+            w.kill();
+            w.start();
+        }
+        assert!(w.status().scanning);
+        // Without an uplink the device does not wake the phone.
+        let sessions = w.status().totals.sessions;
+        w.run(5_000);
+        assert_eq!(w.status().totals.sessions, sessions);
+        w.uplink(0, payload);
+        assert!(w.run_until(20_000, |w| w.answered(0, payload)));
+        assert_eq!(w.status().totals.sessions, sessions + 1);
+        w.phone(|p| {
+            p.app = AppState::Foreground;
+            p.run_time_left_ms = None;
+        });
+        w.run(2 * MINUTE);
+    }
+    assert_eq!(w.server().received().len(), 3);
+    assert_eq!(w.status().stored_uplinks, 0);
+}
+
 /// The system ends the process at one point, for every point of two exchanges: before each call
 /// of the core and before each action.
 #[test]

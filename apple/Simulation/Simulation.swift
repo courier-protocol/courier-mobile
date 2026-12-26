@@ -32,6 +32,9 @@ final class FakePhone: Phone, @unchecked Sendable {
         }?()
     }
 
+    /// Changes the answer to `beginWork` and reports nothing.
+    func changeRunTime(_ runTime: UInt32?) { lock.withLock { _runTime = runTime } }
+
     func start(queue: DispatchQueue, report: @escaping @Sendable (Readings) -> Void) {
         let now = { @Sendable [self] in
             queue.async { [self] in

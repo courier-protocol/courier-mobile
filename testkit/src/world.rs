@@ -387,6 +387,7 @@ impl World {
                 let visible = self.plan.as_ref().is_some_and(|p| {
                     let data = |d: &ServiceData| p.service_data_uuids.contains(&d.uuid);
                     a.service_data.iter().any(data)
+                        || a.service_uuids.iter().any(|u| p.service_uuids.contains(u))
                 });
                 if visible && self.in_range {
                     self.event(Event::Discovered {

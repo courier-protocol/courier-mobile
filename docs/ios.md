@@ -23,7 +23,7 @@ supports iOS 16 and later.
 | Key | When |
 |-----|------|
 | `NSBluetoothAlwaysUsageDescription` | Always. [privacy.md](privacy.md) has a text |
-| `UIBackgroundModes` with `bluetooth-central` | Not needed in this version. The gateway does not scan in the background |
+| `UIBackgroundModes` with `bluetooth-central` | For `limits.background`. Without it the gateway works only while the app is on the screen |
 
 The package has a privacy manifest (`PrivacyInfo.xcprivacy`). It declares the
 file timestamp API with the reason C617.1, no tracking and no collected data.
@@ -99,14 +99,16 @@ has no present position.
 
 ## Background
 
-A gateway in the background does not work in this version:
+Set `limits.background` and declare the background mode `bluetooth-central`.
+Create the gateway and call `resume()` at every start of the app, because iOS
+can start the app for a Bluetooth event.
 
-- With Profile L the core has no scan plan for the background on iOS. The
-  status is `paused` with the reason `background`, also with
-  `limits.background`.
-- When the app goes to the background, the gateway tries to send stored
-  messages in the run time that iOS gives. This was tested with a simulated
-  run time only.
+- iOS wakes the app when a device sends the wake advertisement of the Courier
+  specification. A device sends it while a message waits.
+- iOS decides how often it scans. A message can take longer than in the
+  foreground.
+- iOS does not wake the app after the person closed it in the app switcher.
+- The gateway also sends stored messages in the run time that iOS gives.
 
 An app can send stored messages from its own background task. The app declares
 and registers the task. The handler can look like this:

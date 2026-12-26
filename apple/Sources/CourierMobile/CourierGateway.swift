@@ -72,6 +72,8 @@ public final class CourierGateway: @unchecked Sendable {
     private var readings: Readings?
     /// End of the run time in the background on the clock of the core.
     private var runTimeEnd: UInt64?
+    /// The phone has a background task for this gateway.
+    private var hasRunTime = false
 
     private var watchers: [UUID: AsyncStream<Status>.Continuation] = [:]
     private struct Delivery {
@@ -386,16 +388,19 @@ public final class CourierGateway: @unchecked Sendable {
     /// the new run time before the event.
     private func askForRunTime() {
         guard readings?.app == .background,
-            runTimeEnd.map({ $0 <= Timestamp.now.monoMs }) ?? true,
-            let time = phone.beginWork()
+            runTimeEnd.map({ $0 <= Timestamp.now.monoMs }) ?? !hasRunTime
         else { return }
-        runTimeEnd = Timestamp.now.monoMs + UInt64(time)
+        // Without a limit of the system the end of an earlier run time must not stay in the core. It
+        // would start no connection any more.
+        hasRunTime = true
+        runTimeEnd = phone.beginWork().map { Timestamp.now.monoMs + UInt64($0) }
         appendPhone()
         events.append(.tick)
     }
 
     private func endRunTime() {
-        guard runTimeEnd != nil else { return }
+        guard hasRunTime || runTimeEnd != nil else { return }
+        hasRunTime = false
         runTimeEnd = nil
         phone.endWork()
     }

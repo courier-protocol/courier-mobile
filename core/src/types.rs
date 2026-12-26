@@ -27,11 +27,11 @@ pub enum Platform {
     Android,
 }
 
-/// Format of the advertisements. The format for scans in the background on iOS is not decided
-/// (issue R-16 of the Courier repository).
+/// Format of the advertisements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum DiscoveryFormat {
-    /// Interim profile of spec 4.1. Not for products. Foreground only on iOS.
+    /// Interim profile of spec 4.1. Not for products. In the background on iOS it needs a
+    /// device with the wake advertisement.
     ProfileL,
 }
 

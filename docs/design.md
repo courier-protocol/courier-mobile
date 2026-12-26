@@ -18,18 +18,12 @@ repository.
 
 ## 0. State of the facts
 
-A gateway in the background does not work today. The reasons:
-
-- The advertising format for scanning in the background on iOS is not
-  decided (R-16). Profile L, the only profile that can be on air, has no
-  list of service UUIDs. iOS filters by this list in the background.
-- No part of this library ran on a phone. The measurement app for iOS
-  background scanning exists and did not run yet.
-
-Version 1 therefore has this scope: a gateway that works while the app is
-in the foreground, and an interface that does not change when the
-background format is decided. All statements about the background in this
-document are a design, not a property of a product.
+The gateway works in the foreground and, on iOS, in the background with
+devices that send the wake advertisement of spec 4.1. The advertisement of
+Profile L has no list of service UUIDs, and iOS filters by this list in the
+background. The wake advertisement has only this list. A device sends it
+while an uplink waits. On 2026-12-26 this ran on one iPhone 14 Pro with one
+Thingy:53. All other statements about the background are a design.
 
 Marks for platform facts in this document:
 
@@ -976,8 +970,9 @@ scan plan and the run time.
 A pause for battery, charging or power saving also stops the requests to
 servers. A pause for Bluetooth, storage or the background does not.
 
-With `DiscoveryFormat::ProfileL` on iOS the last row applies. On Android
-the format has a background plan (a filter on service data), and the app
+On iOS the plan for the background is the UUID of Profile L in the list of
+service UUIDs. The system reports a peripheral once for each scan, so the
+adapter starts the scan again after each connection. On Android the format has a background plan (a filter on service data), and the app
 must keep the process alive with its own foreground service. That path is
 not tested.
 
@@ -1093,9 +1088,8 @@ Formats:
 
 | Format | State | iOS foreground | iOS background | Android |
 |--------|-------|----------------|----------------|---------|
-| `ProfileL` | Version 1 | Scan without a system filter. The adapter filters by the UUID of the service data | No plan | System filter on service data [N] |
+| `ProfileL` | Version 1 | Scan without a system filter. The adapter filters by the UUID of the service data | Wake advertisement: system filter on the list of service UUIDs | System filter on service data [N] |
 | Profile S | Not on air: the 16-bit UUID is not assigned (spec 10). The core does not offer it | | | |
-| Format of R-16 | Not decided | | | |
 
 `ProfileL` on iOS in the foreground scans all peripherals, because
 Profile L has no list of service UUIDs. The adapter drops every discovery
@@ -1104,18 +1098,15 @@ without service data of a UUID in the plan before it calls the core.
 What a new format needs:
 
 1. An implementation of `Discovery` and a new value of `DiscoveryFormat`.
-2. If the format has discoveries without a payload: a further result of
-   `read`, and an event in `courier-gateway` that connects without an EID
-   and reads the entries from `info`. This is a change of the protocol rules
-   of spec 4.6 and needs a decision there first. The code has nothing for
-   this case.
+2. If the format has discoveries without a payload: `Found::Wake`. The state
+   machine then connects without an EID and reads the entries from `info`
+   (spec 4.6).
 3. No change in `Event`, `Action`, `ScanPlan` or in an adapter.
 
-The merge of discoveries in the background [O] has one more effect. The
-core cannot expect a new `Discovered` when a device sets `DATA_READY`
-later. A format for the background must make this change visible to iOS as
-a new discovery. R-16 proposes a second UUID for this. Whether iOS then
-reports a new event is not verified.
+The merge of discoveries in the background [O] has one more effect: a
+peripheral that iOS reported does not wake the app again. The device
+therefore uses a new address after each connection, and the adapter starts
+the scan again.
 
 ## 6. Networking
 
@@ -1716,7 +1707,6 @@ never ran.
 
 | Left out | Reason |
 |----------|--------|
-| A gateway in the background on iOS | R-16 is open. The interface is ready (Sections 4, 5) |
 | Profile S | The UUID is not assigned |
 | Blob transfer (spec 7) | Megabytes on a phone of a stranger, a second cache, and consent for metered networks. The gateway answers BLOB-WANT with state 3 |
 | Local claim tool (spec 8.7) | Another product |

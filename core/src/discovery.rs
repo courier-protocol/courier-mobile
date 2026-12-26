@@ -1,7 +1,7 @@
 //! Discovery format: scan plan, parser of discoveries, GATT UUIDs.
 //!
-//! The format for iOS in the background is not decided (issue R-16). A new format is a new
-//! implementation of [`Discovery`]. The interface to the adapters does not change.
+//! iOS in the background reports only devices with a UUID in the list of service UUIDs. The wake
+//! advertisement (spec 4.1) has this list and no payload. A new format is a new implementation of [`Discovery`]. The interface to the adapters does not change.
 
 use crate::types::{AppState, DiscoveryFormat, Platform, ScanPlan, ServiceData};
 use courier_core::adv::{self, AdvPayload, Profile};
@@ -11,16 +11,22 @@ pub(crate) trait Discovery: Send {
     /// The scan for this platform and app state. `None`: the format cannot scan there.
     fn plan(&self, platform: Platform, app: AppState) -> Option<ScanPlan>;
 
-    /// The payload of one discovery. `None`: no Courier device, or not usable.
-    fn read(&self, seen: &Seen<'_>) -> Option<(Profile, AdvPayload)>;
+    /// The content of one discovery. `None`: no Courier device, or not usable.
+    fn read(&self, seen: &Seen<'_>, platform: Platform, app: AppState) -> Option<Found>;
 
     /// Service and characteristic for `Action::Connect`.
     fn gatt(&self) -> (String, String);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Found {
+    Payload(Profile, AdvPayload),
+    /// The device has an uplink. The phone learns the server and the EID after the connection.
+    Wake,
+}
+
 /// What a platform tells about one advertisement.
 pub(crate) struct Seen<'a> {
-    #[allow(dead_code)] // Profile L does not use the list. A format for the background does.
     pub service_uuids: &'a [String],
     pub service_data: &'a [ServiceData],
 }
@@ -43,14 +49,18 @@ pub(crate) fn uuid_text(u: &[u8; 16]) -> String {
     s
 }
 
-/// Interim profile of spec 4.1: service data with a 128-bit UUID, no list of service UUIDs.
+/// Interim profile of spec 4.1: service data with a 128-bit UUID, and the wake advertisement for iOS
+/// in the background.
 struct ProfileL;
 
 impl Discovery for ProfileL {
     fn plan(&self, platform: Platform, app: AppState) -> Option<ScanPlan> {
-        // iOS filters by the list of service UUIDs in the background. Profile L has none.
         if platform == Platform::Ios && app == AppState::Background {
-            return None;
+            return Some(ScanPlan {
+                service_uuids: vec![uuid_text(&PROFILE_L_UUID128)],
+                service_data_uuids: Vec::new(),
+                duplicates: false,
+            });
         }
         Some(ScanPlan {
             service_uuids: Vec::new(),
@@ -59,8 +69,17 @@ impl Discovery for ProfileL {
         })
     }
 
-    fn read(&self, seen: &Seen<'_>) -> Option<(Profile, AdvPayload)> {
+    fn read(&self, seen: &Seen<'_>, platform: Platform, app: AppState) -> Option<Found> {
         let uuid = uuid_text(&PROFILE_L_UUID128);
+        // iOS can add the payload of an earlier advertisement. Its flags can be old, so the list
+        // decides.
+        if platform == Platform::Ios && app == AppState::Background {
+            let listed = seen
+                .service_uuids
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&uuid));
+            return listed.then_some(Found::Wake);
+        }
         let found = seen
             .service_data
             .iter()
@@ -71,7 +90,9 @@ impl Discovery for ProfileL {
         ad.extend(PROFILE_L_UUID128.iter().rev());
         ad.extend(&found.data);
         ad[0] = u8::try_from(ad.len() - 1).ok()?;
-        adv::parse(&ad).filter(|(p, _)| *p == Profile::L)
+        adv::parse(&ad)
+            .filter(|(p, _)| *p == Profile::L)
+            .map(|(profile, p)| Found::Payload(profile, p))
     }
 
     fn gatt(&self) -> (String, String) {
@@ -99,10 +120,29 @@ mod tests {
                 data: data.to_vec(),
             },
         ];
-        ProfileL.read(&Seen {
+        let seen = Seen {
             service_uuids: &[],
             service_data: &service_data,
-        })
+        };
+        match ProfileL.read(&seen, Platform::Ios, AppState::Foreground)? {
+            Found::Payload(profile, p) => Some((profile, p)),
+            Found::Wake => panic!("no wake advertisement"),
+        }
+    }
+
+    #[test]
+    fn only_ios_in_the_background_uses_the_list() {
+        let uuids = [UUID.to_uppercase()];
+        let read = |platform, app| {
+            let seen = Seen {
+                service_uuids: &uuids,
+                service_data: &[],
+            };
+            ProfileL.read(&seen, platform, app)
+        };
+        assert_eq!(read(Platform::Ios, AppState::Background), Some(Found::Wake));
+        assert_eq!(read(Platform::Ios, AppState::Foreground), None);
+        assert_eq!(read(Platform::Android, AppState::Background), None);
     }
 
     #[test]
@@ -127,9 +167,11 @@ mod tests {
     }
 
     #[test]
-    fn profile_l_has_no_plan_for_ios_in_the_background() {
+    fn ios_in_the_background_scans_for_the_list() {
         let plan = |p, a| ProfileL.plan(p, a);
-        assert!(plan(Platform::Ios, AppState::Background).is_none());
+        let s = plan(Platform::Ios, AppState::Background).unwrap();
+        assert_eq!(s.service_uuids, [UUID]);
+        assert!(s.service_data_uuids.is_empty() && !s.duplicates);
         for (p, a) in [
             (Platform::Ios, AppState::Foreground),
             (Platform::Android, AppState::Foreground),

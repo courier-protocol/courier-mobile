@@ -14,7 +14,7 @@ concurrency:
 
 env:
   # The commit of https://codeberg.org/fschuette/courier that the library builds with.
-  COURIER_COMMIT: f82f6364ecd4a3f6ade434ed5fef1597950aee93
+  COURIER_COMMIT: 8617c3ff4f4fc723a504ffecb6d572386c5da652
 
 jobs:
   check:

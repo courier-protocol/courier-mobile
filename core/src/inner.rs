@@ -1,9 +1,9 @@
 //! The mobile gateway: one `courier_gateway::Gateway` with the policy of the phone around it.
 
-use crate::discovery::{self, Discovery, Seen};
+use crate::discovery::{self, Discovery, Found, Seen};
 use crate::guard::{Check, Guard};
 use crate::http::{self, Kind};
-use crate::peers::{Link, Peers};
+use crate::peers::{self, Link, Peers};
 use crate::saved::{self, Saved};
 use crate::types::*;
 use crate::{default_limits, types};
@@ -168,6 +168,8 @@ fn config(options: &Options, limits: &Limits) -> Config {
     Config {
         // The discovery format decides which payloads reach the state machine.
         profiles: vec![Profile::S, Profile::L],
+        // `Discovery::read` reports it only where a phone gets no payload.
+        wake: true,
         cache_bytes: limits.cache_kib as usize * 1024,
         send_location: limits.location != LocationUse::Off,
         coarse_location: limits.location != LocationUse::Exact,
@@ -754,20 +756,24 @@ impl Inner {
         if self.plan.is_none() {
             return;
         }
-        let Some((profile, payload)) = self.discovery.read(seen) else {
+        let (platform, app) = (self.options.platform, self.phone.app);
+        let Some(found) = self.discovery.read(seen, platform, app) else {
             return;
         };
-        let Some(p) = self.peers.seen(peer, payload.eid, self.now) else {
+        let mut data = [0; 31];
+        let (eid, n) = match &found {
+            Found::Payload(profile, p) => (p.eid, adv::encode(*profile, p, &mut data)),
+            Found::Wake => (peers::stand_in(peer), adv::encode_wake(&mut data)),
+        };
+        let Some(p) = self.peers.seen(peer, eid, self.now) else {
             return;
         };
         let (addr, free) = (p.addr, p.link == Link::None);
         let connectable = connectable.unwrap_or(true)
             && free
-            && !self.guard.is_held(&payload.eid, self.now)
+            && !self.guard.is_held(&eid, self.now)
             && !self.session_limit_reached()
             && !self.is_late(LAST_CONNECT);
-        let mut data = [0; 31];
-        let n = adv::encode(profile, &payload, &mut data);
         let event = GwEvent::Advertisement {
             addr,
             data: &data[..n],

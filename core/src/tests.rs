@@ -1,7 +1,7 @@
 //! Tests that need the inside of the core. The tests with a device and a server are in the crate
 //! `courier-mobile-testkit`.
 
-use crate::discovery::{Discovery, Seen};
+use crate::discovery::{Discovery, Found, Seen};
 use crate::*;
 use courier_core::adv::{AdvFlags, AdvPayload, Profile};
 use courier_core::ids::Eid;
@@ -154,7 +154,7 @@ impl Discovery for TwoUuids {
             duplicates: app == AppState::Foreground,
         })
     }
-    fn read(&self, seen: &Seen<'_>) -> Option<(Profile, AdvPayload)> {
+    fn read(&self, seen: &Seen<'_>, _: Platform, _: AppState) -> Option<Found> {
         let flags = AdvFlags {
             data_ready: seen.service_uuids.iter().any(|u| u == "ready"),
             ..AdvFlags::v1()
@@ -162,7 +162,8 @@ impl Discovery for TwoUuids {
         let d = &seen.service_data.first()?.data;
         let hint = d.get(..4)?.try_into().ok()?;
         let eid = Eid::from_slice(d.get(4..)?)?;
-        Some((Profile::S, AdvPayload::new(Profile::S, flags, hint, eid)))
+        let p = AdvPayload::new(Profile::S, flags, hint, eid);
+        Some(Found::Payload(Profile::S, p))
     }
     fn gatt(&self) -> (String, String) {
         ("service".into(), "characteristic".into())

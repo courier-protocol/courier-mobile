@@ -19,10 +19,10 @@ It consists of:
 
 **Do not use it in a product.**
 
-- No part of this library ran on a phone. It never sent or received a
-  Bluetooth packet.
-- A gateway in the background does not work. The advertising format that iOS
-  needs for this is not decided (issue R-16 of the Courier repository).
+- On 2026-12-26 the iOS library ran on one phone (iPhone 14 Pro) and carried
+  messages of one device (Thingy:53) to a public server.
+- In the background on iOS the device must send the wake advertisement
+  (Section 4.1 of the Courier specification). iOS decides how often it scans.
 - The only discovery format is Profile L, which the Courier specification
   calls an interim profile.
 - The Android library was never built with an Android SDK and never ran.
@@ -64,7 +64,8 @@ Not measured and not tested:
 
 - Everything with a radio: discovery, connections, range, duration of a
   session, both on iOS and on Android. The iOS simulator has no Bluetooth.
-- The background on a phone: discovery, run time, restart by the system.
+- The background on a phone: more than one model, restart by the system, Low
+  Power Mode, and several devices at the same time.
 - Battery use and mobile data use.
 - The transport on the Internet, on a mobile network, or with NAT64. The
   tests use the loopback interface.

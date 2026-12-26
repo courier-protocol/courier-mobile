@@ -28,6 +28,16 @@ pub(crate) struct Peer {
     used: u64,
 }
 
+/// Takes the place of the EID that a wake advertisement does not have. It depends on the peripheral
+/// only, so that the hold-down still applies after a new start of the app.
+pub(crate) fn stand_in(peer: &str) -> Eid {
+    // FNV-1a
+    let h = peer.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    Eid::full(h.to_be_bytes()).truncated()
+}
+
 #[derive(Default)]
 pub(crate) struct Peers {
     map: BTreeMap<String, Peer>,

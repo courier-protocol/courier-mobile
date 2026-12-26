@@ -5,7 +5,7 @@
 //! the policy of the phone, the discovery format, the HTTP mapping and the saved state.
 //!
 //! `docs/design.md` has the rules for the adapters (Section 3.10) and the limits of this version.
-//! A gateway in the background on iOS does not work with the present discovery format.
+//! On iOS in the background the phone finds a device only while the device has an uplink.
 //!
 //! The crate forbids unsafe code of its own through the lints of the workspace. The macros of
 //! UniFFI generate the unsafe code of the language border.
