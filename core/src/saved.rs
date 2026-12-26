@@ -7,7 +7,7 @@
 //! The CBOR has no absolute times of the monotonic clock. It has the rest of each time limit and
 //! the wall clock at the time of the save.
 
-use crate::guard::{FailedName, Guard, Hold, Window};
+use crate::guard::{FailedName, Guard, Hold, Wait, Window, RETRY_AFTER_MAX};
 use crate::types::{Limits, LocationUse, Totals};
 use courier_core::consts::{CONSENT_FAILURE_MAX, HOLD_DOWN};
 use courier_core::ids::sha256;
@@ -16,7 +16,7 @@ use courier_gateway::{
 };
 use minicbor::{Decoder, Encoder};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HASH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +80,7 @@ fn write(e: &mut Enc, s: &Saved, now: Instant) -> Result<(), EncError> {
     }
 
     let g = &s.guard;
-    e.array(5)?.array(g.holds.len() as u64)?;
+    e.array(6)?.array(g.holds.len() as u64)?;
     for (eid, h) in &g.holds {
         e.array(2)?.bytes(eid.as_slice())?;
         e.u64(h.until.since(now).0)?;
@@ -96,6 +96,11 @@ fn write(e: &mut Enc, s: &Saved, now: Instant) -> Result<(), EncError> {
         e.array(4)?.str(n.as_str())?.u32(f.failures)?;
         e.u64(f.until.since(now).0)?;
         e.u64(f.forget.since(now).0)?;
+    }
+    e.array(g.waits.len() as u64)?;
+    for (n, w) in &g.waits {
+        e.array(4)?.str(n.as_str())?.u64(w.until.since(now).0)?;
+        e.bool(w.overloaded)?.u32(w.failures)?;
     }
 
     let t = &s.totals;
@@ -219,7 +224,7 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
             })?,
         })
     })?;
-    array(d, 5)?;
+    array(d, 6)?;
     let holds = list(d, |d| {
         array(d, 2)?;
         let eid = eid(d)?;
@@ -241,6 +246,16 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
             forget: until(d, now, Duration(2 * CONSENT_FAILURE_MAX.0))?,
         };
         Some((name, f))
+    })?;
+    let waits = list(d, |d| {
+        array(d, 4)?;
+        let name = name(d)?;
+        let w = Wait {
+            until: until(d, now, RETRY_AFTER_MAX)?,
+            overloaded: d.bool().ok()?,
+            failures: d.u32().ok()?,
+        };
+        Some((name, w))
     })?;
     array(d, 9)?;
     let totals = Totals {
@@ -268,6 +283,7 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
             checks,
             failed_checks,
             failed_names: failed_names.into_iter().collect(),
+            waits: waits.into_iter().collect(),
         },
         totals,
         metered_day: d.u64().ok()?,
@@ -299,6 +315,7 @@ pub(crate) fn shift(guard: &mut Guard, now: Instant, elapsed: Duration) {
         sub(&mut f.until);
         sub(&mut f.forget);
     }
+    guard.waits.values_mut().for_each(|w| sub(&mut w.until));
     guard.prune(now);
 }
 
@@ -317,6 +334,7 @@ mod tests {
         guard.session_started(NOW);
         guard.check(&name, 0, NOW);
         guard.check_failed(&name, NOW);
+        guard.sync_failed(&name, Some(Some(900)), NOW);
         Saved {
             unix_s: 1_800_000_000,
             limits: Limits {
@@ -422,6 +440,8 @@ mod tests {
             NOW + Duration::from_secs(10)
         );
         assert_eq!(g.sessions.0[0], NOW + Duration::from_secs(3550));
+        let wait = g.waits.values().next().unwrap();
+        assert_eq!(wait.until, NOW + Duration::from_secs(850));
         shift(&mut g, NOW, Duration::from_hours(48));
         assert!(g.holds.is_empty() && g.sessions.0.is_empty() && g.failed_names.is_empty());
     }

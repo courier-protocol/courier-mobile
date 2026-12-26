@@ -2,11 +2,12 @@
 //!
 //! `courier_gateway::Snapshot` has the caches only. The system can start the app again every few
 //! seconds, and each start would give new hourly limits, forget failed consent checks (spec 6.1)
-//! and connect to a device again within the hold-down (spec 4.6). This module keeps these values.
+//! and the wait before the next sync (spec 6.4), and connect to a device again within the
+//! hold-down (spec 4.6). This module keeps these values.
 
 use courier_core::consts::{
     CONSENT_FAILURE_FIRST, CONSENT_FAILURE_MAX, CONSENT_NEW_FAILED_PER_HOUR,
-    CONSENT_NEW_TOTAL_PER_HOUR, HOLD_DOWN,
+    CONSENT_NEW_TOTAL_PER_HOUR, HOLD_DOWN, SYNC_RETRY_FIRST, SYNC_RETRY_MAX,
 };
 use courier_gateway::{Duration, Eid, Instant, ServerName};
 use std::collections::{BTreeMap, VecDeque};
@@ -14,6 +15,9 @@ use std::collections::{BTreeMap, VecDeque};
 const HOUR: Duration = Duration::from_hours(1);
 const HOLDS_MAX: usize = 1024;
 const FAILED_NAMES_MAX: usize = 512;
+const WAITS_MAX: usize = 512;
+/// Longest wait that a server can ask for. The state machine uses the same value.
+pub(crate) const RETRY_AFTER_MAX: Duration = Duration::from_hours(24);
 
 /// Events of the last hour. Each value is the time at which the event leaves the window.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -44,6 +48,21 @@ pub(crate) struct FailedName {
     pub forget: Instant,
 }
 
+/// The next sync with a server waits after a failure or an overload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Wait {
+    pub until: Instant,
+    /// The server asked for the wait. A new network does not end it.
+    pub overloaded: bool,
+    pub failures: u32,
+}
+
+/// `first`, doubled for each failure after the first one, at most `max`.
+fn doubling(first: Duration, failures: u32, max: Duration) -> Duration {
+    let factor = 1u64 << failures.saturating_sub(1).min(20);
+    Duration(first.0.saturating_mul(factor)).min(max)
+}
+
 /// Decision about a consent check that the state machine wants to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Check {
@@ -62,6 +81,7 @@ pub(crate) struct Guard {
     pub checks: Window,
     pub failed_checks: Window,
     pub failed_names: BTreeMap<ServerName, FailedName>,
+    pub waits: BTreeMap<ServerName, Wait>,
 }
 
 impl Guard {
@@ -76,6 +96,55 @@ impl Guard {
             w.0.retain(|t| !now.reached(*t));
         }
         self.failed_names.retain(|_, f| !now.reached(f.forget));
+        // A further failure within this time doubles the wait.
+        self.waits
+            .retain(|_, w| !now.reached(w.until.plus(SYNC_RETRY_MAX)));
+    }
+
+    /// The wait before the next sync with `name`.
+    pub fn sync_wait(&self, name: &ServerName, now: Instant) -> Option<Wait> {
+        self.waits
+            .get(name)
+            .copied()
+            .filter(|w| !now.reached(w.until))
+    }
+
+    /// The table of spec 6.4, as in the state machine. `asked`: the server is overloaded, and the
+    /// inner value is `Retry-After` in seconds.
+    pub fn sync_failed(&mut self, name: &ServerName, asked: Option<Option<u32>>, now: Instant) {
+        if self.waits.len() >= WAITS_MAX && !self.waits.contains_key(name) {
+            let old = self.waits.iter().min_by_key(|(_, w)| w.until);
+            if let Some(n) = old.map(|(n, _)| n.clone()) {
+                self.waits.remove(&n);
+            }
+        }
+        let w = self.waits.entry(name.clone()).or_insert(Wait {
+            until: now,
+            overloaded: false,
+            failures: 0,
+        });
+        let time = match asked {
+            Some(s) => {
+                w.overloaded = true;
+                s.map_or(SYNC_RETRY_FIRST, |s| Duration::from_secs(s.max(1).into()))
+                    .min(RETRY_AFTER_MAX)
+            }
+            None => {
+                w.overloaded &= !now.reached(w.until);
+                w.failures = w.failures.saturating_add(1);
+                doubling(SYNC_RETRY_FIRST, w.failures, SYNC_RETRY_MAX)
+            }
+        };
+        w.until = w.until.max(now.plus(time));
+    }
+
+    pub fn sync_passed(&mut self, name: &ServerName) {
+        self.waits.remove(name);
+    }
+
+    /// The phone has a network again. A failure says nothing about the new one.
+    pub fn new_network(&mut self) {
+        self.waits.retain(|_, w| w.overloaded);
     }
 
     /// The state machine was replaced. It does not know the hold-downs of the old one.
@@ -147,9 +216,8 @@ impl Guard {
             forget: now,
         });
         f.failures = f.failures.saturating_add(1);
-        let factor = 1u64 << (f.failures - 1).min(20);
-        let time = Duration(CONSENT_FAILURE_FIRST.0.saturating_mul(factor));
-        f.until = now.plus(time.min(CONSENT_FAILURE_MAX));
+        let time = doubling(CONSENT_FAILURE_FIRST, f.failures, CONSENT_FAILURE_MAX);
+        f.until = now.plus(time);
         // As in the state machine: a further failure within this time doubles the time.
         f.forget = f.until.plus(CONSENT_FAILURE_MAX);
     }
@@ -185,6 +253,38 @@ mod tests {
     }
 
     #[test]
+    fn waits_before_a_sync() {
+        let mut g = Guard::default();
+        let until = |g: &Guard, now| g.sync_wait(&name(0), t(now)).map(|w| w.until);
+        assert_eq!(until(&g, 0), None);
+        for (now, end) in [(0, 60), (60, 180), (180, 420)] {
+            g.sync_failed(&name(0), None, t(now));
+            assert_eq!(until(&g, end - 1), Some(t(end)));
+            assert_eq!(until(&g, end), None);
+        }
+        for _ in 0..40 {
+            g.sync_failed(&name(0), None, t(420));
+        }
+        assert_eq!(until(&g, 420), Some(t(420 + 3600)));
+        // The longest wait counts. The one that the server asked for stays with a new network.
+        g.sync_failed(&name(0), Some(None), t(420));
+        assert_eq!(until(&g, 420), Some(t(420 + 3600)));
+        g.new_network();
+        assert!(until(&g, 420).is_some());
+        g.sync_passed(&name(0));
+        assert_eq!(until(&g, 420), None);
+        for (asked, wait) in [(None, 60), (Some(0), 1), (Some(u32::MAX), 86_400)] {
+            g = Guard::default();
+            g.sync_failed(&name(0), Some(asked), t(0));
+            assert_eq!(until(&g, 0), Some(t(wait)));
+        }
+        g = Guard::default();
+        g.sync_failed(&name(0), None, t(0));
+        g.new_network();
+        assert_eq!(until(&g, 0), None);
+    }
+
+    #[test]
     fn checks_per_hour() {
         let mut g = Guard::default();
         for i in 0..30 {
@@ -210,8 +310,14 @@ mod tests {
             e[..4].copy_from_slice(&i.to_be_bytes());
             g.session_ended(Eid::short(e), t(1));
             g.check_failed(&name(i as usize), t(1));
+            g.sync_failed(&name(i as usize), Some(Some(10 + i)), t(1));
         }
         assert_eq!((g.holds.len(), g.failed_names.len()), (1024, 512));
+        assert_eq!(g.waits.len(), 512);
+        assert!(
+            g.sync_wait(&name(4999), t(5000)).is_some(),
+            "the longest waits stay"
+        );
         let last = *g.holds.keys().last().unwrap();
         assert!(!g.is_held(&last, t(2)), "the machine knows its own holds");
         g.new_machine();

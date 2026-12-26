@@ -84,6 +84,8 @@ struct Exchange {
     kind: Kind,
     name: ServerName,
     uplinks: u64,
+    /// Uplinks and sightings of a sync.
+    items: usize,
     max: u32,
     /// Bytes that count in any case: the request and the estimate for the connection.
     sent: u64,
@@ -112,6 +114,8 @@ pub(crate) struct Inner {
     limits: Limits,
     discovery: Box<dyn Discovery>,
     phone: PhoneState,
+    /// The adapter sent the state of the phone.
+    phone_known: bool,
     now: Instant,
     unix_s: u64,
     gateway: Gateway<Rng>,
@@ -199,6 +203,7 @@ impl Inner {
                 app: AppState::Background,
                 run_time_left_ms: None,
             },
+            phone_known: false,
             now: Instant(now.mono_ms),
             unix_s: now.unix_s,
             peers: Peers::default(),
@@ -379,6 +384,7 @@ impl Inner {
         // These tables name devices and servers. The windows only have times.
         self.guard.holds.clear();
         self.guard.failed_names.clear();
+        self.guard.waits.clear();
         self.totals = Totals {
             since_unix_s: self.unix_s,
             ..Totals::default()
@@ -475,7 +481,7 @@ impl Inner {
     fn finish(&mut self, mut out: Vec<Action>) -> Step {
         let now = self.now;
         self.end_late_attempts(&mut out);
-        self.exchanges.retain(|_, x| !now.reached(x.deadline));
+        self.end_lost_exchanges();
         if self.gateway.next_deadline().is_some_and(|t| now.reached(t)) {
             self.feed(GwEvent::Tick, &mut out);
         }
@@ -557,6 +563,12 @@ impl Inner {
             .run_time_left_ms
             .filter(|_| background)
             .map(|ms| self.now.plus(Duration(u64::from(ms))));
+        // The first state after a start is no new network.
+        let offline = |p: &PhoneState| p.network == NetworkState::Offline;
+        if self.phone_known && offline(&self.phone) && !offline(&state) {
+            self.guard.new_network();
+        }
+        self.phone_known = true;
         self.phone = state;
     }
 
@@ -864,7 +876,7 @@ impl Inner {
             },
             _ => 0,
         };
-        let (name, uplinks) = match &net {
+        let (name, uplinks, items) = match &net {
             NetRequest::Consent { name } => {
                 let checks = self.exchanges.values().filter(|x| x.kind == Kind::Consent);
                 match self.guard.check(name, checks.count(), self.now) {
@@ -872,9 +884,22 @@ impl Inner {
                     Check::Failed => return refuse(NetError::Failed),
                     Check::Later => return refuse(NetError::Offline),
                 }
-                (name.clone(), 0)
+                (name.clone(), 0, 0)
             }
-            NetRequest::Sync { name, body } => (name.clone(), body.uplinks.len() as u64),
+            NetRequest::Sync { name, body } => {
+                // The state machine knows the waits since its start only.
+                if let Some(w) = self.guard.sync_wait(name, self.now) {
+                    let rest = w.until.since(self.now).0.div_ceil(1000);
+                    let retry_after_s = u32::try_from(rest).ok();
+                    return refuse(match w.overloaded {
+                        true => NetError::Overloaded { retry_after_s },
+                        // A new network ends this wait in the state machine, too.
+                        false => NetError::Failed,
+                    });
+                }
+                let uplinks = body.uplinks.len();
+                (name.clone(), uplinks as u64, uplinks + body.sightings.len())
+            }
             NetRequest::BlobMap { .. } | NetRequest::BlobData { .. } => {
                 return refuse(NetError::Failed)
             }
@@ -895,6 +920,7 @@ impl Inner {
                 kind,
                 name,
                 uplinks,
+                items,
                 max: http.max_response_bytes,
                 sent,
                 reserved,
@@ -934,6 +960,7 @@ impl Inner {
         let result = http::result(x.kind, x.max, result);
         match &result {
             Ok(NetResponse::Sync(r)) => {
+                self.guard.sync_passed(&x.name);
                 self.totals.uplinks_forwarded += x.uplinks;
                 self.totals.downlinks_received += r.downlinks.len() as u64;
                 self.totals.last_sync_unix_s = Some(self.unix_s);
@@ -951,13 +978,47 @@ impl Inner {
                 // The state machine has the same rule: without Internet access the check says
                 // nothing about the name.
                 let offline = *other == Err(NetError::Offline) || !self.online;
-                if x.kind == Kind::Consent && !(other.is_err() && offline) {
-                    self.guard.check_failed(&x.name, self.now);
+                match x.kind {
+                    Kind::Consent if other.is_err() && offline => {}
+                    Kind::Consent => self.guard.check_failed(&x.name, self.now),
+                    Kind::Sync => self.sync_failed(&x, other.as_ref().err()),
                 }
             }
         }
         let id = x.request;
         self.feed(GwEvent::Net { id, result }, out);
+    }
+
+    /// The adapter gave no result. The state machine counts a failure at the same time.
+    fn end_lost_exchanges(&mut self) {
+        let now = self.now;
+        let lost: Vec<_> = self
+            .exchanges
+            .iter()
+            .filter(|(_, x)| now.reached(x.deadline))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lost {
+            let x = self.exchanges.remove(&id);
+            if let Some(x) = x.filter(|x| x.kind == Kind::Sync) {
+                self.sync_failed(&x, None);
+            }
+        }
+    }
+
+    /// Records the wait that the state machine begins after this result.
+    fn sync_failed(&mut self, x: &Exchange, error: Option<&NetError>) {
+        let asked = match error {
+            // The state machine sends the items again in other requests.
+            Some(NetError::Rejected) => return,
+            Some(NetError::TooLarge) if x.items > 1 => return,
+            Some(NetError::Overloaded { retry_after_s }) => Some(*retry_after_s),
+            _ => None,
+        };
+        self.guard.sync_failed(&x.name, asked, self.now);
+        // A process that ends within the next seconds must not lose the wait.
+        self.mark_dirty();
+        self.save_now = true;
     }
 
     // --- Saved state --------------------------------------------------------------------------

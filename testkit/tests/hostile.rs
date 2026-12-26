@@ -534,6 +534,78 @@ fn exchanges_at_the_same_time_reserve_their_bytes() {
     assert!((8_000..100 * 1024).contains(&used), "{used}");
 }
 
+/// The times of the sync requests in minutes, in 5 h with a relaunch every 30 s.
+fn syncs_with_relaunches(answer: impl Fn() -> HttpResult) -> Vec<u64> {
+    let mut p = Phone::new(|_| {});
+    assert!(p.session(&[entry(0)]));
+    p.message(0, 1, &message(0, 100));
+    p.advance(100);
+    p.answer(|r| consent(&r.host));
+    p.end();
+    let start = p.now;
+    let mut syncs = Vec::new();
+    for _ in 0..600 {
+        p.advance(100);
+        if !p.http.is_empty() {
+            syncs.push((p.now - start) / 60_000);
+            p.answer(|_| answer());
+        }
+        // Longer than the time to the next save.
+        p.advance(10_000);
+        p.relaunch(19_900);
+    }
+    assert_eq!(p.status().stored_uplinks, 1);
+    syncs
+}
+
+#[test]
+fn the_wait_that_a_server_asks_for_survives_a_relaunch() {
+    let syncs = syncs_with_relaunches(|| HttpResult::Response {
+        status: 503,
+        content_type: None,
+        retry_after: Some("3600".into()),
+        body: vec![],
+    });
+    assert_eq!(syncs.len(), 5, "{syncs:?}");
+    assert!(
+        syncs.windows(2).all(|w| (59..=62).contains(&(w[1] - w[0]))),
+        "{syncs:?}"
+    );
+}
+
+/// 60 s, doubled up to 1 h.
+#[test]
+fn the_wait_after_failures_survives_a_relaunch() {
+    for result in [HttpResult::Failed, HttpResult::NoConnection] {
+        let syncs = syncs_with_relaunches(|| result.clone());
+        assert_eq!(syncs.len(), 10, "{syncs:?}");
+        assert!(syncs[9] - syncs[8] >= 59, "{syncs:?}");
+    }
+}
+
+/// A new network ends the wait after a failure, and not the wait that a server asked for.
+#[test]
+fn a_new_network_ends_the_wait_after_a_failure() {
+    for (status, expected) in [(500, 2), (503, 1)] {
+        let mut p = Phone::new(|_| {});
+        assert!(p.session(&[entry(0)]));
+        p.message(0, 1, &message(0, 100));
+        p.advance(100);
+        p.answer(|r| consent(&r.host));
+        p.end();
+        p.advance(100);
+        assert_eq!(p.requests - p.checks, 1);
+        p.answer(|_| cbor(status, vec![]));
+        p.relaunch(11_000);
+        p.advance(1_000);
+        assert_eq!(p.requests - p.checks, 1);
+        p.network(NetworkState::Offline);
+        p.network(NetworkState::Unmetered);
+        p.advance(1_000);
+        assert_eq!(p.requests - p.checks, expected, "{status}");
+    }
+}
+
 /// Random frames after a valid `info`, with relaunches and answers of a server.
 #[test]
 fn random_frames_in_a_session() {
