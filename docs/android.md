@@ -1,0 +1,147 @@
+# courier-mobile on Android
+
+State: experimental. **This library never ran on Android** and was never built
+with an Android SDK. The Kotlin code passed tests on a Java virtual machine and
+a type check against a framework jar. [android/README.md](../android/README.md)
+says what was compiled. [android/TESTING.md](../android/TESTING.md) has the
+commands for a computer with an SDK.
+
+## Add the library
+
+No package is published. You build from source. You need an Android SDK, an
+NDK, Rust, a JDK 17 or later and Gradle 9.1 or later. The `courier` repository
+must be beside `courier-mobile`.
+
+1. Run `scripts/build-android.sh`. It builds the core for `arm64-v8a` and
+   `x86_64`.
+2. Build the module `android/courier-mobile` with Gradle.
+
+These steps never ran. Android 10 (API 29) is the lowest version.
+
+## Permissions
+
+The manifest of the library declares `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`,
+`INTERNET`, `ACCESS_NETWORK_STATE`, and `BLUETOOTH` and `BLUETOOTH_ADMIN` up to
+API 30.
+
+**Android 12 and later: the app must add one of two declarations.** Without
+one of them Android gives no scan results to the app
+([Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions),
+read on 2026-12-26). The library cannot detect this: its status is `Running`.
+
+If the app never sends a position (`LocationUse.OFF`) and does not use scan
+results for location in another way:
+
+```xml
+<uses-permission
+    android:name="android.permission.BLUETOOTH_SCAN"
+    android:usesPermissionFlags="neverForLocation" />
+```
+
+Android then removes some Bluetooth beacons from the scan results. Whether
+this affects Courier devices was not tested.
+
+In all other cases, declare `ACCESS_FINE_LOCATION` and ask the user for it.
+
+Android 10 and 11: declare `ACCESS_FINE_LOCATION` and ask for it. Android also
+documents `ACCESS_BACKGROUND_LOCATION` for a scan from a service on these
+versions.
+
+Ask for the runtime permissions, then call `setLimits` or `resume`:
+
+```kotlin
+activity.requestPermissions(
+    arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT),
+    1,
+)
+```
+
+Without them the status is `Paused` with the reason `BLUETOOTH_DENIED`.
+
+## Create the gateway
+
+Create one `CourierGateway` in `Application.onCreate` and call `resume()`
+(smallest code in [README.md](../README.md)). The library counts started
+activities from this moment.
+
+## Limits, position, status
+
+```kotlin
+gateway.setLimits {
+    it.copy(
+        metered = true,
+        meteredKibPerDay = 512u,
+        minBatteryPercent = 30u.toUByte(),
+        sessionsPerHour = 30u.toUShort(),
+        cacheKib = 512u,
+    )
+}
+
+// Only after the user agreed. The app reads the position itself.
+gateway.setLimits { it.copy(location = LocationUse.COARSE) }
+gateway.setPosition(Position(52.5, 13.4, 20u))
+
+// In a coroutine. `status` is a StateFlow.
+gateway.status.collect {
+    println("${it.state} ${it.pause} ${it.storedUplinks} ${it.totals.uplinksForwarded}")
+}
+```
+
+`Limits`, `LocationUse`, `Position` and `Status` are in the package
+`io.github.courier.mobile.core`.
+
+## Background and screen off
+
+The library starts no service and shows no notification. It works while the
+process is alive. An app that wants a gateway with the screen off runs its own
+foreground service of the type `connectedDevice` and sets
+`Limits.background`:
+
+```kotlin
+class GatewayService : Service() {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val channel = NotificationChannel("gateway", "Gateway", NotificationManager.IMPORTANCE_LOW)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val notification = Notification.Builder(this, "gateway")
+            .setContentTitle("Forwarding messages of devices near you")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .build()
+        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        (application as DemoApp).gateway.setLimits { it.copy(background = true) }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+```
+
+The app declares the service with `android:foregroundServiceType="connectedDevice"`
+and the permissions `FOREGROUND_SERVICE` and
+`FOREGROUND_SERVICE_CONNECTED_DEVICE`. The code passed a type check only.
+Android restricts the start of such a service from the background. Some vendors
+slow or stop scans with the screen off.
+
+`deliverStored(within)` sends stored messages from a background job of the app:
+
+```kotlin
+suspend fun sendNow(gateway: CourierGateway): Boolean = gateway.deliverStored(20.seconds)
+```
+
+## Private deployment or test
+
+```kotlin
+CourierGateway(
+    context,
+    Configuration(
+        additionalTrustAnchors = listOf(certificate), // DER
+        fixedAddresses = mapOf("courier.example.com" to FixedAddress("192.0.2.10")),
+        allowPrivateAddresses = true,
+    ),
+)
+```
+
+Do not set `allowPrivateAddresses` in an app for the public.
+
+## Delete the data
+
+`gateway.erase()` deletes stored messages and server names. The limits stay.

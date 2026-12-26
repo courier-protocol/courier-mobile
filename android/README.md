@@ -53,6 +53,9 @@ Rules for the app:
 - Ask for `BLUETOOTH_SCAN` and `BLUETOOTH_CONNECT` (Android 12 and later).
   Call `setLimits` or `resume` after the answer. The library reads the
   permissions again then.
+- Android 12 and later: declare `BLUETOOTH_SCAN` with the flag
+  `neverForLocation`, or declare and ask for `ACCESS_FINE_LOCATION`. Without
+  one of the two Android gives no scan results (`docs/android.md`).
 - Android 10 and 11: declare and ask for `ACCESS_FINE_LOCATION`. The library
   does not declare it. Without it the status is `Paused(BluetoothDenied)`.
 - The library starts no foreground service. An app that wants a gateway with
