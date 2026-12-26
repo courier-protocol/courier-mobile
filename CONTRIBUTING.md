@@ -28,7 +28,7 @@ The library is experimental. Open an issue before a large change.
 
 `.github/workflows/ci.yml` runs them. It takes the Courier repository from
 <https://github.com/courier-protocol/courier> at a fixed commit. Change the commit
-in the workflow when the library needs a newer core. The workflow never ran.
+in the workflow when the library needs a newer core.
 
 ## License
 
