@@ -609,6 +609,7 @@ impl Inner {
         match p.bluetooth {
             BluetoothState::Unsupported => return Some(PauseReason::BluetoothUnsupported),
             BluetoothState::Denied => return Some(PauseReason::BluetoothDenied),
+            BluetoothState::NotDeclared => return Some(PauseReason::BluetoothNotDeclared),
             BluetoothState::Off => return Some(PauseReason::BluetoothOff),
             BluetoothState::Ready => {}
         }

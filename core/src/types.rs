@@ -170,8 +170,11 @@ pub struct PhoneState {
 pub enum BluetoothState {
     Ready,
     Off,
+    /// The user or the system denied a permission.
     Denied,
     Unsupported,
+    /// Android: the app does not declare what a scan needs. The user cannot correct this.
+    NotDeclared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -330,6 +333,10 @@ pub enum PauseReason {
     BluetoothOff,
     BluetoothDenied,
     BluetoothUnsupported,
+    /// Android: an error of the app. Its manifest has neither `neverForLocation` for
+    /// `BLUETOOTH_SCAN` nor `ACCESS_FINE_LOCATION`, so the system hides the devices. See
+    /// `docs/android.md`.
+    BluetoothNotDeclared,
     Battery,
     NotCharging,
     PowerSaver,

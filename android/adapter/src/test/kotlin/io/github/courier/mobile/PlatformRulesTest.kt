@@ -3,6 +3,7 @@
 package io.github.courier.mobile
 
 import io.github.courier.mobile.core.AppState
+import io.github.courier.mobile.core.BluetoothState
 import io.github.courier.mobile.core.Event
 import io.github.courier.mobile.core.NetworkState
 import io.github.courier.mobile.core.ScanPlan
@@ -239,5 +240,49 @@ class PhoneRulesTest {
         store.write(byteArrayOf())
         assertNull(store.read())
         directory.deleteRecursively()
+    }
+}
+
+class BluetoothStateTest {
+    private val missing = Permission(declared = false)
+    private val denied = Permission(declared = true)
+    private val granted = Permission(declared = true, granted = true)
+    private val flagged = granted.copy(neverForLocation = true)
+
+    private fun state(sdk: Int, scan: Permission, location: Permission, enabled: Boolean = true) =
+        bluetoothState(sdk, true, enabled, scan, granted, location)
+
+    @Test
+    fun android12NeedsTheFlagOrTheLocation() {
+        for (sdk in listOf(31, 36)) {
+            assertEquals(BluetoothState.NOT_DECLARED, state(sdk, granted, missing))
+            // The user cannot correct it, so it comes before the decisions of the user.
+            assertEquals(BluetoothState.NOT_DECLARED, state(sdk, denied, missing, enabled = false))
+            assertEquals(BluetoothState.DENIED, state(sdk, granted, denied))
+            assertEquals(BluetoothState.READY, state(sdk, granted, granted))
+            assertEquals(BluetoothState.READY, state(sdk, flagged, missing))
+            assertEquals(BluetoothState.READY, state(sdk, flagged, denied))
+            assertEquals(BluetoothState.DENIED, state(sdk, flagged.copy(granted = false), missing))
+            assertEquals(BluetoothState.OFF, state(sdk, flagged, missing, enabled = false))
+            assertEquals(
+                BluetoothState.DENIED,
+                bluetoothState(sdk, true, true, flagged, denied, missing),
+            )
+        }
+    }
+
+    @Test
+    fun android10And11NeedTheLocation() {
+        for (sdk in listOf(29, 30)) {
+            assertEquals(BluetoothState.NOT_DECLARED, state(sdk, flagged, missing))
+            assertEquals(BluetoothState.DENIED, state(sdk, missing, denied))
+            assertEquals(BluetoothState.READY, state(sdk, missing, granted))
+        }
+    }
+
+    @Test
+    fun aPhoneWithoutBluetooth() {
+        val state = bluetoothState(31, false, false, missing, missing, missing)
+        assertEquals(BluetoothState.UNSUPPORTED, state)
     }
 }

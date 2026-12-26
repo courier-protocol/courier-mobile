@@ -11,6 +11,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -135,17 +136,32 @@ internal class AndroidSensors(
     private fun bluetooth(): BluetoothState {
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
         val le = context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)
-        val needed = if (Build.VERSION.SDK_INT >= 31) {
-            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
-        return when {
-            adapter == null || !le -> BluetoothState.UNSUPPORTED
-            needed.any { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED } ->
-                BluetoothState.DENIED
-            adapter.isEnabled -> BluetoothState.READY
-            else -> BluetoothState.OFF
-        }
+        return bluetoothState(
+            Build.VERSION.SDK_INT,
+            adapter != null && le,
+            adapter?.isEnabled == true,
+            permission(Manifest.permission.BLUETOOTH_SCAN),
+            permission(Manifest.permission.BLUETOOTH_CONNECT),
+            permission(Manifest.permission.ACCESS_FINE_LOCATION),
+        )
+    }
+
+    /** The permissions in the merged manifest, with their flags. */
+    private val declared: Map<String, Int> by lazy {
+        val info = context.packageManager
+            .getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+        val flags = info.requestedPermissionsFlags
+        info.requestedPermissions.orEmpty().withIndex()
+            .associate { (i, name) -> name to (flags?.getOrNull(i) ?: 0) }
+    }
+
+    private fun permission(name: String): Permission {
+        val flags = declared[name]
+        return Permission(
+            flags != null,
+            context.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED,
+            // Older versions of Android do not have this flag.
+            (flags ?: 0) and PackageInfo.REQUESTED_PERMISSION_NEVER_FOR_LOCATION != 0,
+        )
     }
 }
