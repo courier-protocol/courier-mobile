@@ -2,9 +2,10 @@
 
 Status: design for version 1. The Rust core and the scripts for the bindings
 exist (work package A, results in Section 9.1). The Swift package exists
-(package B, results in Section 9.2). Package C is the Kotlin module in
-`android/`. Where the code of package A or B showed that the design was
-wrong, this document has the corrected statement.
+(package B, results in Section 9.2). The Kotlin code exists in `android/`
+(package C, results in Section 9.3). Where the code of a package showed that
+the design was wrong, this document has the corrected statement. A review
+found defects of the code that are not corrected. Section 9.6 lists them.
 
 courier-mobile is a library. It turns a phone app into a Courier gateway.
 It is the shared core for iOS and Android. It is not an app and it has no
@@ -135,10 +136,13 @@ fun onSwitch(on: Boolean) {
 }
 ```
 
-The manifest of the library declares `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`
-and `INTERNET`. The app asks for the runtime permissions, because a request
+The manifest of the library declares `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`,
+`INTERNET` and `ACCESS_NETWORK_STATE`, and `BLUETOOTH` and `BLUETOOTH_ADMIN`
+up to API 30. `ConnectivityManager` and the scan of Android 10 and 11 need
+the last three. The app asks for the runtime permissions, because a request
 needs an activity. Without the permissions the status is
-`Paused(BluetoothDenied)`.
+`Paused(BluetoothDenied)`. The app also declares how it uses scan results
+(`docs/android.md`). The library does not declare this.
 
 ### 1.4. Public interface of the two adapters
 
@@ -215,14 +219,19 @@ logic. Its parts:
 | Timer | one `DispatchSourceTimer` | Calls `Tick` at `wake_at_mono_ms` |
 | Clock | `mach_continuous_time`, `Date` | A monotonic time that counts during sleep, and the wall clock |
 
-### 2.3. Kotlin adapter (module `courier-mobile`)
+### 2.3. Kotlin adapter (modules `adapter` and `courier-mobile`)
+
+The module `adapter` is plain Kotlin: `CourierGateway`, the order of the
+calls, the GATT steps, the transport and the store. It builds and runs on a
+Java virtual machine without an Android SDK. The module `courier-mobile` has
+the classes that use Android.
 
 | Part | API of the platform | Task |
 |------|---------------------|------|
 | Queue | one `HandlerThread` | Every call into the core comes from this thread |
 | Radio | `BluetoothLeScanner`, `BluetoothGatt` | As on iOS. Requests the ATT MTU. Writes one frame at a time and waits for `onCharacteristicWrite` |
 | Transport | OkHttp with an own `Dns` | One HTTP exchange per action (Section 6.2). Not `HttpURLConnection`: it has no hook for the address filter |
-| Store | `Context.noBackupFilesDir`, `AtomicFile` | One file, not in backups |
+| Store | `Context.noBackupFilesDir`, a new file and then `Files.move` with `ATOMIC_MOVE` | One file, not in backups. Not `AtomicFile`: plain Java runs in the tests on a computer |
 | Sensors | `ConnectivityManager.NetworkCallback`, `BatteryManager`, `PowerManager`, `ProcessLifecycleOwner` or an activity callback | Build `PhoneState` and report changes |
 | Timer | `Handler.postDelayed` on the queue | Calls `Tick` at `wake_at_mono_ms` |
 | Clock | `SystemClock.elapsedRealtime()`, `System.currentTimeMillis()` | As on iOS |
@@ -702,6 +711,10 @@ saves the new limits without messages, so the user can switch the gateway
 off, and `erase` returns `Save` with an empty state. All profiles of the
 workspace keep `panic = "unwind"`.
 
+Known defect: step 2 does not occur when the panic is in `status`. `status`
+returns no actions, and the core drops the stop actions. The adapter then
+continues to scan and keeps open connections (Section 9.6).
+
 ### 3.9. Persistence
 
 The saved state is one byte string: 8 bytes of a SHA-256 checksum, then
@@ -760,12 +773,20 @@ Its tables have at most 1024 EIDs and 512 names. For a held EID the core
 reports the advertisement to the state machine as not connectable. The
 sighting is still recorded.
 
-Two gaps stay. The core knows only the EID of the advertisement, not the
+Four gaps stay. The core knows only the EID of the advertisement, not the
 other EIDs that a device gave in `info`. After a relaunch the phone can
 therefore connect to the same device within 60 s if it advertises another
 of its EIDs. The limit of 10 unknown hints per hour (spec 4.6) starts again
 at a relaunch. `sessions_per_hour` and the limit for consent checks bound
 both.
+
+The guard does not keep the pacing of sync requests. After a relaunch the
+core has lost the delay that a server asked for with `Retry-After`
+(spec 6.4) and the backoff after failed syncs. It has also lost the time of
+the last sync of sightings. A new process sends one sync at once to every
+server with stored uplinks. No limit of the guard bounds these two gaps. In
+a simulation with a relaunch every 30 s, a server that answered 503 with
+`Retry-After: 3600` got 60 sync requests in 30 min, not 1 (Section 9.6).
 
 ### 3.10. Rules for the adapter
 
@@ -1038,8 +1059,9 @@ pool and the session cache of the client when the network changes. The API
 calls for both are not verified.
 
 The own prefixes come from the interfaces of the phone: `getifaddrs` on
-iOS, `LinkProperties` of all networks on Android. If the list cannot be
-read, the result is `NoConnection`.
+iOS, `java.net.NetworkInterface` on Android. The Android call is plain Java
+and is not verified on Android. If the list cannot be read, the result is
+`NoConnection`.
 
 A mobile network with IPv6 only gives synthesized addresses (NAT64) for
 servers with IPv4 only. The address filter of `courier-gateway` checks the
@@ -1142,12 +1164,25 @@ On a metered network the core does this:
   offline until 00:00 UTC.
 - It lowers `max_response_bytes` to the rest of the day, but not below
   32 KiB. Requests that run at the same time and this lower bound can
-  exceed the limit. A server can therefore use at most the rest of the day
-  plus one response per running exchange.
+  exceed the limit.
 
 The counter is an estimate. The core does not see the bytes of TLS, DNS
 and TCP. A sync with one uplink is about 1.5 KiB of HTTP data plus the
 connection.
+
+Known defect: the counter does not bound what a server makes the phone
+receive (Section 9.6). The core counts the decoded body of a response plus
+200 bytes. It does not count the bytes that the transport received:
+
+- A result `Failed` counts 0 bytes of the response. The adapters report
+  `Failed` for a body above the limit after they read up to
+  `max_response_bytes`.
+- The decoder accepts up to 64 KiB plus two times `max_response_bytes` for
+  one response. Chunk extensions can fill this size around a small body.
+
+In a simulation of 15 h on a metered network with the default limit of
+1024 KiB, four servers that sent bodies above the limit could send 20 MiB.
+The counter showed 0.5 MiB and the gateway continued to forward.
 
 ### 6.5. Offline carry
 
@@ -1235,9 +1270,10 @@ The state file is input like any other. The core parses it with limits and
 
 | Attack | Limit |
 |--------|-------|
-| Large responses | 4096 bytes for consent, 256 KiB for sync. On a metered network the counter of the day |
+| Large responses | 4096 bytes for consent, 256 KiB for sync, for each response. On a metered network the counter of the day does not bound them (known defect, Section 6.4) |
 | Many downlinks to store | The cache shares. A server reaches only its own share |
 | Slow responses | Time limit of 30 s, less with a budget |
+| Many requests through 429 or 503 | The gateway waits for the time in `Retry-After`. The wait is lost at a relaunch (Section 3.9) |
 | Redirect to another host | Not followed |
 | Point its name at an address in the network of the phone | Address filter |
 | Recognize the phone | No cookie, no identifier, no TLS session ticket across networks. The IP address stays |
@@ -1361,17 +1397,22 @@ delegate calls and the queue.
 
 ### 8.4. Tests of the Kotlin module
 
-The development computer has a JDK 21 and no Android SDK. Code without
-Android classes can be compiled and run there with the Kotlin compiler
-(`scripts/check-kotlin.sh`). Package C states what a computer with an SDK
-must run. The plan:
+The development computer has a JDK 21 and no Android SDK. The tests run on
+a Java virtual machine with the core built for the host and loaded through
+JNA. `scripts/check-android.sh` runs them. It needs a JDK 17 or later and
+Gradle 9.1 or later.
 
-- JVM unit tests with the core built for the host and loaded through JNA:
-  the same end to end and restart tests as in Swift, with `SimDevice` and
-  `SimServer`.
-- OkHttp transport against `TlsServer` on the JVM.
-- The classes that use `BluetoothLeScanner` and `BluetoothGatt` have no
-  test before a phone exists.
+| Test | It uses | Runs on |
+|------|---------|---------|
+| `GatewayTest`: end to end, also over HTTPS, restart with a stored uplink, a damaged file, `deliverStored` | `SimDevice`, `SimServer`, `TlsServer` | JVM |
+| `TransportTest`: OkHttp against `TlsServer`: TLS 1.3 only, wrong name, unknown CA, address filter, redirect, body above the limit, no extra headers | real transport | JVM |
+| `LinksTest`, `ScanScheduleTest`, `PhoneRulesTest`: order of the GATT steps and writes, limits for scan starts, network state, foreground state, state file | fakes | JVM |
+| Type check of the Android classes and of a sample app (`stubcheck`) | the jar `org.robolectric:android-all`, which is not the SDK | Compiler only |
+
+The classes that use `BluetoothLeScanner`, `BluetoothGatt` and the sensors
+of Android are compiled by the type check and never executed. They have no
+test before a phone exists. `android/TESTING.md` lists what a computer with
+an SDK and a phone must run.
 
 ## 9. Work plan
 
@@ -1387,7 +1428,9 @@ testkit/                crate courier-mobile-testkit
 bindgen/                crate uniffi-bindgen (command line tool)
 Package.swift           Swift package CourierMobile
 apple/Sources, apple/Tests
-android/                Gradle module courier-mobile
+android/adapter         Gradle module, plain Kotlin
+android/courier-mobile  Gradle module, Android library
+android/stubcheck       type check without an Android SDK
 scripts/                build of the libraries and of the bindings
 docs/
 ```
@@ -1479,6 +1522,10 @@ Not run: `SystemCentral.swift` (CoreBluetooth), the end of the run time that
 iOS gives, state restoration, the transport on the Internet or on a mobile
 network, and every version of iOS other than 27.0.
 
+Known defect: `resume()` and `erase()` keep a state file that is not
+readable. `setLimits` does not. It continues with an empty state and writes
+the file (Section 9.6).
+
 Use: run `scripts/build-apple.sh`, then add the directory of the repository
 as a local package. The generated Swift file and the library are not in Git,
 so an app cannot use the URL of the repository.
@@ -1502,6 +1549,29 @@ Acceptance criteria on this computer:
 Acceptance criteria on a computer with an Android SDK, later: the module
 compiles, the JVM tests pass, and the core builds for `arm64-v8a` and
 `x86_64`.
+
+Results on 2026-12-26 (JDK 21, Gradle 9.1.0, no Android SDK):
+
+1. `scripts/check-android.sh` passes: 31 tests of the module `adapter` on a
+   Java virtual machine, and the type check of the module `courier-mobile`
+   and of a sample app against `org.robolectric:android-all`.
+2. The code has two modules, not one (Section 2.3). The logic is in
+   `adapter`, so that it builds and runs without an SDK.
+3. The store, the source of the own prefixes and the manifest differ from
+   the first design. Sections 1.3, 2.3 and 6.1 have the present state.
+4. `CourierGateway.close()` exists in addition to Section 1.4. It is for
+   tests and needs the opt-in `CourierPlatformApi`.
+
+Not built and not run: the Android library (`courier-mobile/build.gradle.kts`,
+the manifest, the R8 rules), lint, `scripts/build-android.sh` and with it
+the core for Android targets, and every class that uses Android. Nothing
+ran on a phone or an emulator.
+
+Open: on Android 12 and later an app must declare `BLUETOOTH_SCAN` with
+`neverForLocation`, or declare and request `ACCESS_FINE_LOCATION`. The
+library covers neither and does not report a missing declaration. By the
+documentation of Android the status is then `Running` and no scan result
+arrives. This was not reproduced.
 
 ### 9.4. Left out of version 1
 
@@ -1563,6 +1633,25 @@ Both:
     the estimate of Section 6.4.
 15. Resolution and address filter on a mobile network with IPv6 only.
 16. The whole path with a real device and a real server.
+
+### 9.6. Known defects of the code
+
+A review on 2026-12-26 found these defects. The code is not corrected. The
+proofs were tests in a copy of the repository. They are not in Git.
+
+| No. | Where | Defect | Correction |
+|-----|-------|--------|------------|
+| 1 | `core/src/inner.rs` (`on_http`, `start_exchange`), `core/src/http.rs` (`response_bytes`, the size check of a response) | The data counter for metered networks counts the decoded body and not the received bytes. A result `Failed` counts 0. A server can make the phone receive many times `metered_kib_per_day` (Section 6.4) | Reserve `max_response_bytes` when a metered exchange starts. Give back the unused part only for a response, by the received size. Lower the size limit of the decoder |
+| 2 | `core/src/guard.rs`, `core/src/inner.rs` | The pacing of sync requests does not survive a relaunch: `Retry-After`, the backoff after failures, the interval of sightings (Section 3.9) | Keep per server name the time until which syncs wait. Refuse a sync before that time with `Overloaded` |
+| 3 | `core/src/lib.rs`, `GatewayCore::status` | After a panic in `status` the core drops the stop actions. The scan and open connections continue (Section 3.8) | Keep the stop step and return it from the next call that returns a step |
+| 4 | `apple/Sources/CourierMobile/CourierGateway.swift`, `setLimits` | With a state file that is not readable, `setLimits` continues with an empty state and writes the file. Stored messages and the choice of the user are lost (Section 9.2) | Keep the change and apply it after the file was read |
+
+Seen in the code and not proven by a test:
+
+- On iOS a cancelled `deliverStored` does not tell the core that its run
+  time ended. The Kotlin adapter does this.
+- Both adapters send the ACK to the device also when the write of the state
+  file failed.
 
 ## 10. Sources
 
