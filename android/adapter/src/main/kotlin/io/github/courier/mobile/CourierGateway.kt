@@ -10,7 +10,6 @@ import io.github.courier.mobile.core.Event
 import io.github.courier.mobile.core.GatewayCoreInterface
 import io.github.courier.mobile.core.HttpResult
 import io.github.courier.mobile.core.Limits
-import io.github.courier.mobile.core.LocationUse
 import io.github.courier.mobile.core.Options
 import io.github.courier.mobile.core.PhoneState
 import io.github.courier.mobile.core.Platform
@@ -21,8 +20,12 @@ import io.github.courier.mobile.core.Step
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.time.Duration
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -45,6 +48,10 @@ public class CourierGateway @CourierPlatformApi constructor(
 
     private val core: GatewayCoreInterface
     private val statusFlow: MutableStateFlow<Status>
+    private val positionFlow = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
     // All fields below belong to the queue.
     private var started = false
@@ -55,7 +62,6 @@ public class CourierGateway @CourierPlatformApi constructor(
     private var cancelTimer: (() -> Unit)? = null
     private var phone: PhoneState? = null
     private var sent: PhoneState? = null
-    private var position: Position? = null
     private var idle = true
     private var faultHandled = false
     private val deliveries = mutableListOf<Delivery>()
@@ -99,17 +105,26 @@ public class CourierGateway @CourierPlatformApi constructor(
             // The app calls this after the user answered a permission dialog.
             sensors.refresh()
             call { core.setLimits(clock.now(), change(core.limits())) }
-            if (core.limits().location != LocationUse.OFF) position?.let { send(Event.Position(it)) }
         }
     }
 
-    /** Position from the app. The gateway uses it only if the limits allow location. */
+    /** One element each time the gateway wants a position. Answer with [setPosition]. */
+    public val positionRequests: SharedFlow<Unit>
+        get() = positionFlow.asSharedFlow()
+
+    /**
+     * The servers that answered a message of this phone in the last 7 days, newest first.
+     * `Limits.exactServers` can hold these names. Do not write them to a log.
+     */
+    public val carriedServers: List<String>
+        get() = queue.sync { core.carriedServers(clock.now()) }
+
+    /**
+     * Position from the app, or `null` if it has none. The gateway uses it only if the limits
+     * allow location, and it drops a position that is older than 30 s.
+     */
     public fun setPosition(position: Position?) {
-        queue.post {
-            this.position = position
-            // `start` sends it otherwise.
-            if (started) send(Event.Position(position))
-        }
+        queue.post { if (started) send(Event.Position(position)) }
     }
 
     /** Deletes all stored messages and names of servers. The limits stay. */
@@ -185,7 +200,6 @@ public class CourierGateway @CourierPlatformApi constructor(
             onState = { state -> onQueue { phone = state; sendPhone() } },
             onNetworkChange = { onQueue { transport.networkChanged() } },
         )
-        position?.let { send(Event.Position(it)) }
     }
 
     private fun onQueue(task: () -> Unit) {
@@ -251,6 +265,7 @@ public class CourierGateway @CourierPlatformApi constructor(
                 } else {
                     notSent += action.id
                 }
+                is Action.RequestPosition -> positionFlow.tryEmit(Unit)
             }
         }
         if (!saved) {

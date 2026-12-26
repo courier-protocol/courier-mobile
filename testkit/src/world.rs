@@ -16,6 +16,7 @@ const START_MS: u64 = 1_000_000;
 const CONNECT_MS: u64 = 120;
 const FRAME_MS: u64 = 10;
 const NET_MS: u64 = 60;
+const POSITION_MS: u64 = 1_000;
 const ATT_MTU: u16 = 185;
 /// Time from the end of the process to the next start.
 const RESTART_MS: u64 = 3_000;
@@ -32,6 +33,7 @@ enum Ev {
     Down(u64),
     Request(u32, u64, HttpRequest),
     Reply(u32, u64, HttpResult),
+    Position(u32, Option<Position>),
     Restart,
 }
 
@@ -65,6 +67,8 @@ pub struct World {
     pub server_hangs: bool,
     /// The state file is not writable.
     pub save_fails: bool,
+    /// The answer of the app to a request for a position, 1 s later. `None`: it gives no answer.
+    pub position: Option<Option<Position>>,
 
     /// The process ends at this point. A point is before each call of the core and before each
     /// action.
@@ -110,6 +114,7 @@ impl World {
             connect_hangs: false,
             server_hangs: false,
             save_fails: false,
+            position: None,
             kill_at: None,
             points: 0,
             process: 0,
@@ -275,6 +280,11 @@ impl World {
                     self.push(NET_MS, Ev::Request(self.process, id, request));
                 }
                 Action::Save { state } => self.file = (!state.is_empty()).then_some(state),
+                Action::RequestPosition => {
+                    if let Some(p) = self.position {
+                        self.push(POSITION_MS, Ev::Position(self.process, p));
+                    }
+                }
             }
         }
         if failed && self.core.is_some() {
@@ -463,6 +473,11 @@ impl World {
                     });
                 }
             }
+            Ev::Position(process, position) => {
+                if process == self.process && self.core.is_some() {
+                    self.event(Event::Position { position });
+                }
+            }
             Ev::Restart => self.start(),
         }
     }
@@ -477,6 +492,9 @@ impl World {
     }
     pub fn requests(&self) -> usize {
         self.count(|a| matches!(a, Action::Http { .. }))
+    }
+    pub fn position_requests(&self) -> usize {
+        self.count(|a| matches!(a, Action::RequestPosition))
     }
     pub fn uplink(&self, dev: usize, payload: &[u8]) {
         assert!(self.devices[dev].uplink(self.now, payload.to_vec()));

@@ -15,7 +15,7 @@ over TLS.
 | Party | What it learns |
 |-------|----------------|
 | Server of a nearby device | The IP address of the phone and the time of each connection. The message of the device (encrypted). The rotating identifier of a device that the phone heard, when, and the signal strength, also without a message |
-| Server, if location is on | In addition the position of the phone, rounded to about 1 km (`coarse`) or as given (`exact`) |
+| Server, if location is on | In addition the position of the phone at the time when it picked up a message: rounded to about 1 km for every server, and as exact as the phone knows it only for servers that the user chose |
 | Any server name that a Bluetooth sender presents | The IP address of the phone and the time, from one check. At most 30 such checks per hour |
 | DNS resolver and network operator | The names of the servers |
 | Person with access to the stored file | Encrypted messages, rotating identifiers, server names, limits, counters. No keys |
@@ -27,6 +27,8 @@ no cookie and no credentials. A server can link requests by the IP address.
 |-------------|----------|
 | Messages in both directions | At most 24 h |
 | Server names | At most 7 days |
+| Servers that the user chose for the exact position | Until the user removes them. `erase()` keeps them |
+| Position of the phone | Not stored |
 | Limits and counters | Until the app is removed. `erase()` deletes the counters |
 
 The library removes expired data while the app runs. If the app does not run,
@@ -64,12 +66,24 @@ your app does not offer.
 
 > **Add your location**
 >
+> When your phone picks up a message, [app name] asks it for one location.
 > The servers of the devices near you then also receive your location,
-> rounded to about 1 km. They can use it to find out where a device was.
-> Location is off unless you switch it on.
+> rounded to about 1 km. They can use it to find out where a device was, and
+> so where your phone was. Location is off unless you switch it on.
 
-For `exact`, replace "rounded to about 1 km" with "as exact as your phone
-knows it".
+### Choice of servers for the exact location (`exact`)
+
+> **Servers with precise location**
+>
+> The servers that you choose here get your location as exact as your phone
+> knows it. Every other server gets it rounded to about 1 km.
+>
+> The list shows the servers that your phone carried messages to in the last
+> 7 days. A device can name any server. Choose only a server of a company that
+> you trust, for example your employer, and check its name first.
+
+Fill the list from `carriedServers`. Show each name completely. Do not let the
+user type a name, and do not select one in advance.
 
 ### Switch for mobile data
 
@@ -98,7 +112,8 @@ The headers of the network packets are not in the count
 > that these devices name. The operators of these servers are not [company],
 > unless the device belongs to [company]. They receive your IP address, the
 > time, the encrypted message, a changing identifier of the device and the
-> signal strength. If you switch on location, they also receive your location.
+> signal strength. If you switch on location, they also receive your location,
+> rounded to about 1 km. Only servers that you chose receive it exactly.
 > Neither your phone nor [company] can read the messages.
 >
 > Your phone stores messages that wait for a connection for at most 24 hours,

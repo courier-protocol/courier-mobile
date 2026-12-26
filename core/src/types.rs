@@ -58,6 +58,9 @@ pub struct Limits {
     pub sessions_per_hour: u16,
     /// Position in sightings (spec 6.3). Default `Off`.
     pub location: LocationUse,
+    /// Servers that get the exact position with `LocationUse::Exact`. The core keeps at most 8
+    /// valid server names and removes the rest. Default: empty.
+    pub exact_servers: Vec<String>,
     /// Size of the message cache in KiB. Default 1024, from 64 to 4096.
     pub cache_kib: u32,
 }
@@ -65,8 +68,9 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum LocationUse {
     Off,
-    /// Rounded to 1e-2 degrees, about 1 km (spec 6.3).
+    /// Rounded to 1e-2 degrees, about 1 km, for every server (spec 6.3).
     Coarse,
+    /// Exact for `Limits::exact_servers`. Rounded to 1e-2 degrees for every other server.
     Exact,
 }
 
@@ -129,8 +133,9 @@ pub enum Event {
     /// The state file could not be written. After a failed `Action::Save` the adapter executes no
     /// `Action::Write` of the same step, and this is its next event. The core tries again.
     SaveFailed,
-    /// Position from the app, or `None` if no position is available. Without effect if the user
-    /// did not allow location.
+    /// Position from the app, or `None` if it has none. The answer to `Action::RequestPosition`.
+    /// `None` also deletes the positions that the core holds for sightings. Without effect if the
+    /// user did not allow location.
     Position {
         position: Option<Position>,
     },
@@ -148,7 +153,10 @@ pub struct Position {
     /// Degrees, WGS 84.
     pub latitude: f64,
     pub longitude: f64,
+    /// Radius in metres.
     pub accuracy_m: Option<u32>,
+    /// Time since the phone measured the position. The core drops a position above 30 s.
+    pub age_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -242,6 +250,8 @@ pub enum Action {
     /// Writes the state file before the next action. An empty `state` deletes it. See
     /// `Event::SaveFailed` for a failure.
     Save { state: Vec<u8> },
+    /// The app gives one position with `Event::Position`, or `None` if it has none.
+    RequestPosition,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

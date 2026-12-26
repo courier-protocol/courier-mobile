@@ -8,11 +8,13 @@ use crate::saved::{self, Saved};
 use crate::types::*;
 use crate::{default_limits, types};
 use courier_core::adv;
+use courier_core::consts::LOCATION_MAX_AGE;
 use courier_core::frame::Frame;
 use courier_core::time::earliest;
 use courier_gateway::{
-    Action as GwAction, Config, ConnId, Duration, Event as GwEvent, Gateway, Instant, Location,
-    NetError, NetRequest, NetResponse, NetResult, Profile, RequestId, ServerName, Snapshot,
+    Action as GwAction, Config, ConnId, Duration, Event as GwEvent, Fix, Gateway, Instant,
+    Location, NetError, NetRequest, NetResponse, NetResult, Profile, RequestId, ServerName,
+    Snapshot,
 };
 use rand_core::RngCore;
 use std::collections::BTreeMap;
@@ -45,6 +47,14 @@ const METERED_SYNC_MIN: u32 = 32 * 1024;
 /// Without this rest of the day the gateway is offline on a metered network.
 const METERED_REST_MIN: u64 = CONNECTION_BYTES + http::received_max(METERED_SYNC_MIN) as u64;
 const DAY_S: u64 = 86_400;
+
+/// Shortest time between two requests for a position.
+const POSITION_PAUSE: Duration = Duration::from_secs(60);
+/// The core waits for a position for this time.
+const POSITION_WAIT: Duration = Duration::from_secs(15);
+const EXACT_SERVERS_MAX: usize = 8;
+const CARRIED_MAX: usize = 32;
+const CARRIED_DAYS: u64 = 7;
 
 /// SplitMix64. The state machine selects among waiting names with it. This needs no cryptographic
 /// quality.
@@ -131,7 +141,12 @@ pub(crate) struct Inner {
     totals: Totals,
     metered_day: u64,
     metered_bytes: u64,
-    position: Option<Location>,
+    /// The last `Action::RequestPosition`.
+    position_asked: Option<Instant>,
+    /// The core waits for the answer until this time.
+    position_until: Option<Instant>,
+    /// Servers that answered an uplink, with the day, newest first.
+    carried: Vec<(ServerName, u64)>,
 
     /// What the state machine and the adapter know.
     online: bool,
@@ -172,13 +187,32 @@ fn config(options: &Options, limits: &Limits) -> Config {
         wake: true,
         cache_bytes: limits.cache_kib as usize * 1024,
         send_location: limits.location != LocationUse::Off,
-        coarse_location: limits.location != LocationUse::Exact,
+        // A phone never sends the exact position to all servers.
+        coarse_location: true,
+        exact_location_for: match limits.location {
+            LocationUse::Exact => server_names(&limits.exact_servers),
+            _ => Vec::new(),
+        },
+        location_max_age: Some(LOCATION_MAX_AGE),
         allow_private_addresses: options.allow_private_addresses,
         ..Config::default()
     }
 }
 
+/// The valid names, each one once.
+fn server_names(names: &[String]) -> Vec<ServerName> {
+    let mut valid = Vec::new();
+    for n in names.iter().filter_map(|n| ServerName::new(n).ok()) {
+        if valid.len() < EXACT_SERVERS_MAX && !valid.contains(&n) {
+            valid.push(n);
+        }
+    }
+    valid
+}
+
 fn permitted(mut l: Limits) -> Limits {
+    let exact = server_names(&l.exact_servers);
+    l.exact_servers = exact.iter().map(|n| n.as_str().into()).collect();
     l.min_battery_percent = l.min_battery_percent.min(100);
     l.sessions_per_hour = l.sessions_per_hour.min(1000);
     l.cache_kib = l.cache_kib.clamp(64, 4096);
@@ -228,7 +262,9 @@ impl Inner {
             },
             metered_day: now.unix_s / DAY_S,
             metered_bytes: 0,
-            position: None,
+            position_asked: None,
+            position_until: None,
+            carried: Vec::new(),
             online: false,
             plan: None,
             suspend_at: None,
@@ -267,14 +303,16 @@ impl Inner {
         self.totals = s.totals;
         self.metered_day = s.metered_day;
         self.metered_bytes = s.metered_bytes;
+        self.carried = s.carried;
+        let forgot = self.forget_carried();
         let count = |c: &Snapshot| (c.names.len(), c.uplinks.len(), c.downlinks.len());
         let before = count(&s.cache);
         self.gateway = Gateway::new(config(&self.options, &self.limits), Rng::new());
         self.gateway.restore(self.now, s.cache, off_for);
         let cache = self.gateway.snapshot(self.now);
-        self.purge_at = first_expiry(&cache, self.now);
+        self.purge_at = self.first_expiry(&cache);
         // Expired messages leave the file, too.
-        self.dirty = count(&cache) != before;
+        self.dirty = count(&cache) != before || forgot;
     }
 
     #[cfg(test)]
@@ -356,10 +394,11 @@ impl Inner {
             // `save_result` has the effect.
             Event::SaveFailed => {}
             Event::Position { position } => {
-                self.position = position
-                    .filter(|_| self.limits.location != LocationUse::Off)
-                    .and_then(location);
-                self.feed(GwEvent::Position(self.position), &mut out);
+                self.position_until = None;
+                if self.limits.location != LocationUse::Off {
+                    // The core keeps no copy.
+                    self.feed(GwEvent::Position(position.and_then(fix)), &mut out);
+                }
             }
         }
         self.finish(out)
@@ -374,16 +413,13 @@ impl Inner {
         self.begin(now);
         self.save_result(false);
         let mut out = Vec::new();
-        if self.limits.location == LocationUse::Off {
-            self.position = None;
-        }
-        if (old.cache_kib, old.location) != (self.limits.cache_kib, self.limits.location) {
+        let of_machine = |l: &Limits| (l.cache_kib, l.location, l.exact_servers.clone());
+        if of_machine(&old) != of_machine(&self.limits) {
             self.end_links(&mut out);
             let cache = self.gateway.snapshot(self.now);
             self.replace_gateway();
             self.gateway.restore(self.now, cache, Duration::ZERO);
             self.guard.new_machine();
-            self.feed(GwEvent::Position(self.position), &mut out);
         }
         self.mark_dirty();
         self.save_now = true;
@@ -411,10 +447,17 @@ impl Inner {
             since_unix_s: self.unix_s,
             ..Totals::default()
         };
-        self.feed(GwEvent::Position(self.position), &mut out);
+        self.carried.clear();
         self.mark_dirty();
         self.save_now = true;
         self.finish(out)
+    }
+
+    pub fn carried_servers(&mut self, now: Timestamp) -> Vec<String> {
+        self.unix_s = now.unix_s;
+        self.forget_carried();
+        let names = self.carried.iter().map(|(n, _)| n.as_str().into());
+        names.collect()
     }
 
     pub fn status(&mut self, now: Timestamp) -> Status {
@@ -529,6 +572,7 @@ impl Inner {
             self.purge_at = None;
             self.mark_dirty();
         }
+        self.request_position(&mut out);
         let quiet = self.is_quiet();
         if self.must_save(quiet) {
             // The adapter does not execute what needs the file after a save that failed: an ACK
@@ -547,8 +591,28 @@ impl Inner {
             actions: out,
             wake_at_mono_ms: self.wake_at().map(|t| t.max(now.plus(Duration(1))).0),
             status_changed: changed || self.changed,
-            idle: quiet && (!self.dirty || self.save_failed),
+            idle: quiet && !self.awaits_position() && (!self.dirty || self.save_failed),
         }
+    }
+
+    /// One position is of use now: a sighting could carry it.
+    fn request_position(&mut self, out: &mut Vec<Action>) {
+        let now = self.now;
+        self.position_until = self.position_until.filter(|t| !now.reached(*t));
+        let asked = |t: Instant| !now.reached(t.plus(POSITION_PAUSE));
+        if self.limits.enabled
+            && self.gateway.wants_position()
+            && !self.position_asked.is_some_and(asked)
+        {
+            self.position_asked = Some(now);
+            self.position_until = Some(now.plus(POSITION_WAIT));
+            out.push(Action::RequestPosition);
+        }
+    }
+
+    /// Without time for a request to a server the position is of no use.
+    fn awaits_position(&self) -> bool {
+        self.position_until.is_some() && !self.is_late(LAST_REQUEST)
     }
 
     fn present(&self) -> Shown {
@@ -588,6 +652,7 @@ impl Inner {
         }
         add(self.save_at);
         add(self.purge_at);
+        add(self.position_until);
         add(self.save_unconfirmed.then_some(now));
         for before in [LAST_REQUEST, LAST_SAVE] {
             add(self.before_suspend(before).filter(|t| !now.reached(*t)));
@@ -1033,6 +1098,9 @@ impl Inner {
                 self.totals.uplinks_forwarded += x.uplinks;
                 self.totals.downlinks_received += r.downlinks.len() as u64;
                 self.totals.last_sync_unix_s = Some(self.unix_s);
+                if x.uplinks > 0 {
+                    self.record_carried(x.name.clone());
+                }
                 if x.uplinks > 0 || !r.downlinks.is_empty() {
                     self.mark_dirty();
                 }
@@ -1101,6 +1169,34 @@ impl Inner {
         self.gateway = Gateway::new(config(&self.options, &self.limits), Rng::new());
         self.exchanges.clear();
         self.online = false;
+        self.position_until = None;
+    }
+
+    fn record_carried(&mut self, name: ServerName) {
+        self.carried.retain(|(n, _)| *n != name);
+        self.carried.insert(0, (name, self.unix_s / DAY_S));
+        self.carried.truncate(CARRIED_MAX);
+    }
+
+    /// Removes the names that are too old. Returns true if one was.
+    fn forget_carried(&mut self) -> bool {
+        let (today, before) = (self.unix_s / DAY_S, self.carried.len());
+        // The age of an entry is not known if the wall clock moved back.
+        let age = |day: u64| today.checked_sub(day);
+        self.carried
+            .retain(|(_, day)| age(*day).is_some_and(|d| d < CARRIED_DAYS));
+        self.carried.len() != before
+    }
+
+    /// The time at which the first entry of the saved state expires.
+    fn first_expiry(&self, cache: &Snapshot) -> Option<Instant> {
+        let first = self.carried.iter().map(|(_, day)| *day).min();
+        let names = first.map(|day| {
+            let end = (day + CARRIED_DAYS) * DAY_S;
+            self.now
+                .plus(Duration::from_secs(end.saturating_sub(self.unix_s)))
+        });
+        earliest(first_expiry(cache, self.now), names)
     }
 
     fn mark_dirty(&mut self) {
@@ -1146,7 +1242,8 @@ impl Inner {
         self.limits_unsaved = false;
         self.save_unconfirmed = self.save_failed;
         let cache = self.gateway.snapshot(self.now);
-        self.purge_at = first_expiry(&cache, self.now);
+        self.forget_carried();
+        self.purge_at = self.first_expiry(&cache);
         Action::Save {
             state: self.encode(cache),
         }
@@ -1161,6 +1258,7 @@ impl Inner {
             totals: self.totals.clone(),
             metered_day: self.metered_day,
             metered_bytes: self.metered_bytes,
+            carried: self.carried.clone(),
         };
         saved::encode(&s, self.now)
     }
@@ -1194,12 +1292,16 @@ fn permitted_mtu(m: u16) -> u16 {
     m.clamp(courier_core::consts::ATT_MTU_MIN, 517)
 }
 
-/// Degrees to the unit of spec 6.3, 1e-4 degrees.
-fn location(p: types::Position) -> Option<Location> {
-    let valid = p.latitude.abs() <= 90.0 && p.longitude.abs() <= 180.0;
-    valid.then(|| Location {
-        lat: (p.latitude * 1e4).round() as i32,
-        lon: (p.longitude * 1e4).round() as i32,
-        accuracy: p.accuracy_m,
+/// Degrees to the unit of spec 6.3, 1e-4 degrees. `None`: the position is too old or no position.
+fn fix(p: types::Position) -> Option<Fix> {
+    let age = Duration(u64::from(p.age_ms));
+    let valid = p.latitude.abs() <= 90.0 && p.longitude.abs() <= 180.0 && age <= LOCATION_MAX_AGE;
+    valid.then(|| Fix {
+        location: Location {
+            lat: (p.latitude * 1e4).round() as i32,
+            lon: (p.longitude * 1e4).round() as i32,
+            accuracy: p.accuracy_m,
+        },
+        age,
     })
 }

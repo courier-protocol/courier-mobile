@@ -150,7 +150,7 @@ impl Phone {
                     self.http.push((id, request));
                 }
                 Action::Save { state } => self.file = Some(state),
-                Action::Scan { .. } | Action::Disconnect { .. } => {}
+                Action::Scan { .. } | Action::Disconnect { .. } | Action::RequestPosition => {}
             }
         }
         if failed {

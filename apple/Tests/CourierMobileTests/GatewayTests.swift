@@ -16,7 +16,8 @@ struct GatewayTests {
         gateway.resume()
         #expect(gateway.limits == defaultLimits() && gateway.status.state == .off)
         #expect(await gateway.deliverStored(within: .seconds(20)))
-        gateway.setPosition(.init(latitude: 1, longitude: 2, accuracyM: nil))
+        gateway.setPosition(.init(latitude: 1, longitude: 2, accuracyM: nil, ageMs: 0))
+        #expect(gateway.carriedServers.isEmpty)
         gateway.setLimits { $0.minBatteryPercent = 30 }
         #expect(gateway.limits.minBatteryPercent == 30)
         #expect(setup.central.starts == 0 && setup.transport.requests == 0)
@@ -48,6 +49,33 @@ struct GatewayTests {
         gateway.setLimits { $0.enabled = false }
         #expect(gateway.status.state == .off && !gateway.status.scanning)
         #expect(setup.central.starts == 1)
+    }
+
+    /// The gateway asks for one position after a pickup, and the server gets it once.
+    @Test func positionAfterAPickup() async throws {
+        let gateway = setup.gateway()
+        let answers = Task {
+            var requests = 0
+            for await _ in gateway.positionRequests {
+                requests += 1
+                gateway.setPosition(
+                    .init(latitude: 48.137154, longitude: 11.576124, accuracyM: 12, ageMs: 0))
+                break
+            }
+            return requests
+        }
+        // The stream exists before the first request.
+        try await Task.sleep(for: .milliseconds(100))
+        gateway.setLimits {
+            $0.enabled = true
+            $0.location = .exact
+        }
+        setup.send("with a place")
+        try await wait("no response") { setup.hasResponse(to: "with a place") }
+        #expect(await answers.value == 1)
+        try await wait("no server") { gateway.carriedServers == [serverName] }
+        gateway.erase()
+        #expect(gateway.carriedServers.isEmpty && gateway.limits.location == .exact)
     }
 
     /// Mobile data is off: the uplink waits in the file. A new process sends it in a background

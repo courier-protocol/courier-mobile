@@ -105,6 +105,13 @@ impl GatewayCore {
         })
     }
 
+    /// Names of the servers that answered an uplink of this phone in the last 7 days, newest first,
+    /// at most 32. For the choice of `Limits::exact_servers` only. The adapter and the app do not
+    /// write them to a log.
+    pub fn carried_servers(&self, now: Timestamp) -> Vec<String> {
+        self.lock().carried_servers(now)
+    }
+
     /// Deletes stored messages, names of servers and counters. The limits stay, and so do the
     /// counts for the limits per hour and per day.
     pub fn erase(&self, now: Timestamp) -> Step {
@@ -124,6 +131,7 @@ pub fn default_limits() -> Limits {
         min_battery_percent: 20,
         sessions_per_hour: 60,
         location: LocationUse::Off,
+        exact_servers: Vec::new(),
         cache_kib: 1024,
     }
 }

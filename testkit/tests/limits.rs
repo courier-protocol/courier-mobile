@@ -275,6 +275,7 @@ fn location() {
         latitude: 51.234_567,
         longitude: -7.654_321,
         accuracy_m: Some(12),
+        age_ms: 0,
     });
     for (choice, expected) in [
         (LocationUse::Off, None),
@@ -282,8 +283,11 @@ fn location() {
         (LocationUse::Exact, Some((512_346, -76_543, Some(12)))),
     ] {
         let mut w = World::running();
-        w.limits(|l| l.location = choice);
-        w.event(Event::Position { position });
+        w.limits(|l| {
+            l.location = choice;
+            l.exact_servers = vec![NAME.into()];
+        });
+        w.position = Some(position);
         // A server gets the position only for an EID that the gateway read in a session. The first
         // contact uses an EID of its own.
         for message in [b"x", b"y"] {

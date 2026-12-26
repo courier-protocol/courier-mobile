@@ -85,17 +85,43 @@ heard in the last 30 s. It is 0 while the gateway does not scan. After `fault`, 
 ## Position
 
 The library asks for no location permission and reads no location. If the user
-agrees, the app asks iOS for the permission, sets the limit and gives positions
-to the library:
+agrees, the app asks iOS for the permission and sets the limit. The library then
+asks the app for one position after it picked up a message, at most once in
+60 s:
 
 ```swift
 gateway.setLimits { $0.location = .coarse }
-gateway.setPosition(.init(latitude: 52.5, longitude: 13.4, accuracyM: 20))
+for await _ in gateway.positionRequests {
+    let place = await oneLocation()  // Your code: `requestLocation()` with a time limit.
+    gateway.setPosition(place.map {
+        .init(latitude: $0.latitude, longitude: $0.longitude, accuracyM: 20, ageMs: 0)
+    })
+}
 ```
 
-`coarse` rounds to 0.01 degrees, about 1 km. `exact` sends the position that
-the app gives, in units of 0.0001 degrees. Call `setPosition(nil)` when the app
-has no present position.
+Read the stream for the whole life of the app. Answer each element, with `nil`
+if the app has no position. In the background the library keeps its run time for
+up to 15 s until the answer comes. `ageMs` is the time since iOS measured the
+position. The library sends no position that is older than 30 s.
+
+`coarse` rounds to 0.01 degrees, about 1 km, for every server. `exact` sends
+the position in units of 0.0001 degrees, but only to the servers in
+`exactServers`. Every other server gets the rounded one:
+
+```swift
+let names = gateway.carriedServers  // The user chooses from these.
+gateway.setLimits {
+    $0.location = .exact
+    $0.exactServers = chosen
+}
+```
+
+`carriedServers` has the servers that answered a message of this phone in the
+last 7 days. Do not write the names to a log. A device can name any server, so
+the user must check the name ([privacy.md](privacy.md) has a text).
+
+It is not verified that iOS gives a position after a Bluetooth wake-up with the
+permission "While Using". Without one the library sends no position.
 
 ## Background
 

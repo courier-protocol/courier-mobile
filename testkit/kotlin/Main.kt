@@ -44,7 +44,7 @@ class Run {
                 }
                 is Action.Http -> events.add(Event.Http(a.id, server.exchange(now, a.request), 4000uL))
                 is Action.Save -> file = a.state
-                is Action.Scan -> {}
+                is Action.Scan, is Action.RequestPosition -> {}
             }
         }
     }

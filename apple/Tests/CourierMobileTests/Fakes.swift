@@ -31,6 +31,7 @@ final class FaultyCore: GatewayCoreProtocol, @unchecked Sendable {
         return none
     }
     func limits() -> Limits { defaultLimits() }
+    func carriedServers(now: Timestamp) -> [String] { [] }
     func setLimits(now: Timestamp, limits: Limits) -> Step { none }
     func status(now: Timestamp) -> Status {
         let real = GatewayCore(
@@ -83,6 +84,7 @@ final class SavingCore: GatewayCoreProtocol, @unchecked Sendable {
     }
     func erase(now: Timestamp) -> Step { core.erase(now: now) }
     func limits() -> Limits { core.limits() }
+    func carriedServers(now: Timestamp) -> [String] { core.carriedServers(now: now) }
     func setLimits(now: Timestamp, limits: Limits) -> Step {
         core.setLimits(now: now, limits: limits)
     }

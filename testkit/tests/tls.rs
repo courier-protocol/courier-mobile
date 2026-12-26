@@ -161,7 +161,7 @@ fn uplink_over_https() {
                         result,
                     });
                 }
-                Action::Scan { .. } | Action::Save { .. } => {}
+                Action::Scan { .. } | Action::Save { .. } | Action::RequestPosition => {}
             }
             if let Some(peer) = of {
                 let peer = || peer.clone();

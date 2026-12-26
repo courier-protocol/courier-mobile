@@ -9,9 +9,11 @@ import io.github.courier.mobile.core.GatewayCore
 import io.github.courier.mobile.core.GatewayCoreInterface
 import io.github.courier.mobile.core.HttpRequest
 import io.github.courier.mobile.core.HttpResult
+import io.github.courier.mobile.core.LocationUse
 import io.github.courier.mobile.core.NetworkState
 import io.github.courier.mobile.core.Options
 import io.github.courier.mobile.core.PauseReason
+import io.github.courier.mobile.core.Position
 import io.github.courier.mobile.core.RunState
 import io.github.courier.mobile.core.Status
 import io.github.courier.mobile.core.Step
@@ -33,6 +35,10 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 private const val NAME = "iot.example.com"
@@ -198,6 +204,28 @@ class GatewayTest {
         p.gateway.erase()
         assertTrue(p.gateway.limits.enabled)
         await("empty cache") { p.gateway.status.value.storedUplinks == 0u }
+    }
+
+    /** The gateway asks for one position after a pickup. */
+    @Test
+    fun positionAfterAPickup() {
+        val p = process()
+        val asked = java.util.concurrent.atomic.AtomicInteger()
+        val scope = CoroutineScope(Dispatchers.Default)
+        scope.launch {
+            p.gateway.positionRequests.collect {
+                asked.incrementAndGet()
+                p.gateway.setPosition(Position(48.137154, 11.576124, 12u, 0u))
+            }
+        }
+        // The collector exists before the first request.
+        Thread.sleep(100)
+        assertTrue(device.uplink(monoMs(), message))
+        p.gateway.setLimits { it.copy(enabled = true, location = LocationUse.EXACT) }
+        await("response") { device.responses(message).isNotEmpty() }
+        await("server") { p.gateway.carriedServers == listOf(NAME) }
+        assertEquals(1, asked.get())
+        scope.cancel()
     }
 
     /** The core stops after an error in `status`. The gateway fetches the actions for it at once. */

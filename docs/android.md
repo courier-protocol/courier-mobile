@@ -82,7 +82,11 @@ gateway.setLimits {
 
 // Only after the user agreed. The app reads the position itself.
 gateway.setLimits { it.copy(location = LocationUse.COARSE) }
-gateway.setPosition(Position(52.5, 13.4, 20u))
+// In a coroutine. One element after a pickup, at most one in 60 s. Answer each one, with null
+// if the app has no position. The last value is the age in milliseconds.
+gateway.positionRequests.collect {
+    gateway.setPosition(Position(52.5, 13.4, 20u, 0u))
+}
 
 // In a coroutine. `status` is a StateFlow.
 gateway.status.collect {
@@ -95,6 +99,11 @@ last 30 s.
 
 `meteredKibPerDay` below 70 permits no request. The gateway starts a request
 only if the largest possible answer fits into the rest of the day.
+
+`LocationUse.COARSE` rounds to about 1 km for every server. `EXACT` sends the
+exact position only to the servers in `Limits.exactServers`. The user chooses
+them from `gateway.carriedServers`: the servers that answered a message of this
+phone in the last 7 days. Do not write these names to a log.
 
 `Limits`, `LocationUse`, `Position` and `Status` are in the package
 `io.github.courier.mobile.core`.

@@ -1,6 +1,7 @@
 public protocol GatewayCoreProtocol: AnyObject, Sendable
 open class GatewayCore: GatewayCoreProtocol, @unchecked Sendable
 public convenience init(options: Options, saved: Data?, now: Timestamp)
+open func carriedServers(now: Timestamp) -> [String]
 open func erase(now: Timestamp) -> Step
 open func handle(now: Timestamp, event: Event) -> Step
 open func limits() -> Limits
@@ -33,6 +34,7 @@ public struct Limits: Equatable, Hashable
     public var minBatteryPercent: UInt8
     public var sessionsPerHour: UInt16
     public var location: LocationUse
+    public var exactServers: [String]
     public var cacheKib: UInt32
 public struct FfiConverterTypeLimits: FfiConverterRustBuffer
 public func FfiConverterTypeLimits_lift(_ buf: RustBuffer) throws -> Limits
@@ -56,6 +58,7 @@ public struct Position: Equatable, Hashable
     public var latitude: Double
     public var longitude: Double
     public var accuracyM: UInt32?
+    public var ageMs: UInt32
 public struct FfiConverterTypePosition: FfiConverterRustBuffer
 public func FfiConverterTypePosition_lift(_ buf: RustBuffer) throws -> Position
 public struct ScanPlan: Equatable, Hashable
@@ -117,6 +120,7 @@ public enum Action: Equatable, Hashable
     case disconnect(peer: String)
     case http(id: UInt64, request: HttpRequest)
     case save(state: Data)
+    case requestPosition
 public struct FfiConverterTypeAction: FfiConverterRustBuffer
 public func FfiConverterTypeAction_lift(_ buf: RustBuffer) throws -> Action
 public enum AppState: Equatable, Hashable

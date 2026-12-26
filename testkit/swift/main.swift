@@ -55,7 +55,7 @@ var peer: String?
                     receivedBytes: 4000))
         case .save(let state):
             file = state
-        case .scan:
+        case .scan, .requestPosition:
             break
         }
     }

@@ -65,8 +65,8 @@ What you must do in the app:
 What the library does not do:
 
 - It shows no user interface and no notification.
-- It asks for no location permission. If the user allows location, your app
-  gives positions to the library.
+- It asks for no location permission. If the user allows location, the
+  library asks your app for one position after a pickup, and your app gives it.
 - It registers no background tasks and starts no foreground service.
 
 ### 1.2. Smallest app code for iOS
@@ -149,7 +149,9 @@ Both adapters have the same small surface. The names follow the language.
 | `resume()` | Continues with the stored limits. Call it at every app start |
 | `limits`, `setLimits { }` | Reads and changes the limits of the user (Section 3.4) |
 | `status`, `statusUpdates` | Status and counters (Section 3.7). A stream on iOS, a `StateFlow` on Android |
-| `setPosition(position)` | Position from the app, used only if the user allows location |
+| `positionRequests` | One element each time the gateway wants a position. A stream on iOS, a `SharedFlow` on Android |
+| `setPosition(position)` | Position from the app, used only if the user allows location. `nil`: the app has none |
+| `carriedServers` | Names of the servers that answered a message of this phone in the last 7 days, for the choice of `Limits.exactServers` |
 | `deliverStored(within:)` | Sends stored messages now. For a background task of the app (Section 6.5) |
 | `erase()` | Deletes all stored messages and names |
 | `bluetoothPermission` (iOS) | The Bluetooth permission of the app, without a dialog and without a start of Bluetooth: not asked, refused, restricted, allowed |
@@ -312,6 +314,11 @@ impl GatewayCore {
 
     pub fn limits(&self) -> Limits;
 
+    /// Names of the servers that answered an uplink of this phone in the last 7 days, newest
+    /// first, at most 32. For the choice of `Limits::exact_servers` only. The adapter and the
+    /// app do not write them to a log.
+    pub fn carried_servers(&self, now: Timestamp) -> Vec<String>;
+
     /// Status and counters for a user interface. After an internal error the state is `Fault`, and
     /// the next call that returns a step has the actions that stop the work.
     pub fn status(&self, now: Timestamp) -> Status;
@@ -410,6 +417,9 @@ pub struct Limits {
     pub sessions_per_hour: u16,
     /// Position in sightings (spec 6.3). Default `Off`.
     pub location: LocationUse,
+    /// Servers that get the exact position with `LocationUse::Exact`. The core keeps at most 8
+    /// valid server names and removes the rest. Default: empty.
+    pub exact_servers: Vec<String>,
     /// Size of the message cache in KiB. Default 1024. The core uses a value from 64 to 4096.
     pub cache_kib: u32,
 }
@@ -417,8 +427,9 @@ pub struct Limits {
 #[derive(uniffi::Enum)]
 pub enum LocationUse {
     Off,
-    /// Rounded to 1e-2 degrees, about 1 km (spec 6.3).
+    /// Rounded to 1e-2 degrees, about 1 km, for every server (spec 6.3).
     Coarse,
+    /// Exact for `exact_servers`. Rounded to 1e-2 degrees for every other server.
     Exact,
 }
 ```
@@ -430,7 +441,12 @@ The core stores the limits in the saved state. An app that loses the file
 gets the defaults. A lost or damaged file therefore switches the gateway
 off, never on.
 
-A change of `cache_kib` or `location` builds the state machine again,
+`courier-gateway` applies the precision for each server when it builds a
+request (spec 6.3). The core never gives it the setting "exact for all
+servers". The names in `exact_servers` are a choice of the user: `erase` keeps
+them.
+
+A change of `cache_kib`, `location` or `exact_servers` builds the state machine again,
 because these values are part of its `Config`: the core takes a `Snapshot`,
 creates a `Gateway` with the new `Config` and restores the snapshot. This is
 the same path as a start of the app. It ends open sessions and drops
@@ -473,7 +489,8 @@ pub enum Event {
     Http { id: u64, result: HttpResult, received_bytes: u64 },
     /// The state file could not be written. After a failed `Action::Save` this is the next event.
     SaveFailed,
-    /// Position from the app, or `None` if no position is available.
+    /// Position from the app, or `None` if it has none. The answer to
+    /// `Action::RequestPosition`.
     Position { position: Option<Position> },
 }
 
@@ -485,7 +502,10 @@ pub struct Position {
     /// Degrees, WGS 84.
     pub latitude: f64,
     pub longitude: f64,
+    /// Radius in metres.
     pub accuracy_m: Option<u32>,
+    /// Time since the phone measured the position.
+    pub age_ms: u32,
 }
 
 #[derive(uniffi::Record)]
@@ -545,6 +565,11 @@ pub enum HttpResult {
 data per UUID. It carries no raw advertisement, because CoreBluetooth has
 none. The meaning of the fields is in the core (Section 5).
 
+`Position` has no effect with `LocationUse::Off`. A position that is older
+than 30 s, or that has no valid coordinates, counts as `None`. `None` deletes
+the positions that the state machine holds for sightings. The core gives the
+position to the state machine and keeps no copy.
+
 ### 3.6. Step and actions
 
 ```rust
@@ -575,6 +600,8 @@ pub enum Action {
     Http { id: u64, request: HttpRequest },
     /// Writes the state file. An empty `state` deletes it.
     Save { state: Vec<u8> },
+    /// The app gives one position with `Event::Position`, or `None` if it has none.
+    RequestPosition,
 }
 
 #[derive(uniffi::Record)]
@@ -621,8 +648,19 @@ Timers: the core has one deadline. It is the earliest of
 `Gateway::next_deadline`, the end of a connection attempt, the end of an
 exchange without a result (60 s), the next save, the end of the time in
 which a device counts as in range, the first expiry of a
-stored message, 3 s and 2 s before the end of the run time, and 00:00 UTC
-if the data limit of the day is reached. The adapter holds one timer.
+stored message or of the name of a server, 3 s and 2 s before the end of the
+run time, the end of the wait for a position, and 00:00 UTC if the data limit
+of the day is reached. The adapter holds one timer.
+
+`RequestPosition`: after each event the core asks `Gateway::wants_position`.
+The answer is true if a device in range named a server in a session, the
+precision of this server is not "none", and this server got no location for the
+EID of the device yet. The core then asks the app for one position, at most
+once in 60 s. A stream of positions does not exist. `Step::idle` is false until
+the answer, so that a background task of the system stays open. After 15 s, or
+3 s before the end of the run time, the core stops waiting. A position that
+comes later is still used if it is not older than 30 s. The sighting with the
+position then goes to the server in a request of its own.
 
 The core numbers the exchanges itself. The state machine starts its own
 numbers again when the core replaces it, and a late result of an old
@@ -717,6 +755,10 @@ The table of peers has 512 entries, which is also the largest count.
 The status contains no EID, no hint, no server name and no peer
 identifier. An app cannot use it to track devices.
 
+`carried_servers` is separate for this reason. It has only names of servers
+that answered a sync with at least one uplink. A name that a device presented
+is not in it before that. The user chooses from this list and types no name.
+
 The core takes the counters from the events and actions that pass through
 it. It takes the cache numbers from `Gateway::snapshot` when `status` is
 called. `courier-gateway` needs no change for this.
@@ -758,10 +800,17 @@ against a person who can write the file. The state contains:
   uplinks, downlinks,
 - the guard (below),
 - the totals and the data counter of the day,
-- `unix_s` of the save.
+- `unix_s` of the save,
+- the table of `carried_servers`: at most 32 names, each with the day of the
+  last answer. A name leaves the table and the file after 7 days.
+
+A position is never part of the state.
 
 A state with a wrong checksum, another version or a missing part counts as
-no state.
+no state. The version is 4. The core also reads version 3, which has no
+`exact_servers` and no table of servers. The user of version 3 chose no server,
+so its value `Exact` is read as `Coarse`. All other limits stay. The file
+`core/src/state_v3.bin` has a state that version 3 wrote, for the test.
 
 The core returns `Action::Save`:
 
@@ -1339,9 +1388,14 @@ What other parties learn about the user of the phone:
   make phones near it show their IP address to a host of its choice. The
   limit is 30 checks per hour (spec 6.1).
 - A network observer sees the server names in DNS and in SNI.
-- With `LocationUse::Coarse` or `Exact`, servers get the position of the
-  phone with sightings. Only servers that the device named in `info` get it
-  (spec 6.2).
+- A server learns the position of the phone only if the user allowed it,
+  rounded to about 1 km. It learns the exact position only if the user chose
+  this server by name. Only servers that the device named in `info` get a
+  position (spec 6.2, 6.3).
+- A Bluetooth sender can name a server whose name looks like the one of the
+  employer of the user. `carried_servers` has only servers that passed the
+  consent check and answered an uplink. This does not prove who operates the
+  server. The user must check the name, and the app must say so.
 - The gateway sends no identifier of itself. A server can link two
   requests of one phone by the IP address only.
 
@@ -1355,7 +1409,8 @@ The cache is on the phone of a person who has no relation to the devices.
 |----------|-------|
 | Content | Encrypted messages, EIDs, tags, server names, limits, counters. No keys |
 | Size | `Limits.cache_kib`, default 1 MiB, at most 4 MiB. Shares per server name of spec 6.7 |
-| Lifetime | Uplinks 24 h. Downlinks as the server says, at most 24 h. Names at most 7 days. The core drops older content at each start |
+| Position | None. It is in the memory of the process until the state machine forgets the EID or gets another position |
+| Lifetime | Uplinks 24 h. Downlinks as the server says, at most 24 h. Names at most 7 days. Names in `exact_servers` until the user removes them. The core drops older content at each start |
 | iOS place | `Library/Application Support/<bundle>/courier/state`, protection class `completeUntilFirstUserAuthentication`, directory excluded from backups (`isExcludedFromBackup`) |
 | Android place | `noBackupFilesDir/courier/state`. The storage of the app is encrypted by the system |
 | Write | Atomic: a new file, then a rename |
@@ -1376,6 +1431,7 @@ The state file is input like any other. The core parses it with limits and
 | Cause many connections to drain the battery | `sessions_per_hour`, hold-down of 60 s, at most 4 connections at a time |
 | Hold a connection open | The state machine ends a session after 30 s. The core ends an attempt after 10 s |
 | Send frames that are malformed | Parsed in `courier-gateway`, which has tests with random input. A panic ends in `RunState::Fault`, not in a crash of the app |
+| Offer messages often to learn the way of the phone | One position request in 60 s, at most 60 per hour while location is on, and `sessions_per_hour`. Every server other than the chosen ones gets rounded values |
 | Advertise at a high rate | The table of heard EIDs has 4096 entries. Each discovery is one call into the core. Section 9.1 has the measured cost of this path |
 | Use the phone to send traffic to a host | The consent check and the address filter (spec 6.1, Section 6.1) |
 
@@ -1405,7 +1461,10 @@ these points in the words of the app:
 3. It uses the Internet connection. Mobile data is off unless the user
    allows it, with a limit per day.
 4. Servers of the devices see the IP address of the phone.
-5. The position is not sent. A second switch allows it, coarse or exact.
+5. The position is not sent. A second choice allows it: rounded to about 1 km
+   for every server, or in addition exact for servers that the user chose by
+   name. The app says that a device can name any server and that the user must
+   check the name.
 6. The user can switch the gateway off and delete the stored messages at
    any time.
 
@@ -1466,7 +1525,8 @@ requires this for every workspace that builds this crate.
 | End to end | A device with an uplink is discovered. The server verifies the uplink. The device verifies the response in the same session |
 | Off by default | A new core returns no action for any event. A damaged state gives the default limits |
 | Limits | Each `PauseReason` stops the scan and gives the right status. Metered off: the uplink is stored and sent on an unmetered network. The data counter stops requests at the limit and starts again on the next day. Exchanges at the same time reserve their bytes |
-| Location | No position in any sync request with `Off`. Rounded values with `Coarse` |
+| Location | `testkit/tests/location.rs`: no position and no request for one with `Off`. Rounded values with `Coarse`. With `Exact` a chosen server gets exact values and another server gets rounded ones in the same run. One request for a position per pickup, at most one in 60 s. `idle` waits for the answer, at most 15 s. A position older than 30 s is dropped. No position in any `Save`. `carried_servers` has only servers that answered an uplink, for 7 days. At most 8 valid names in `exact_servers` |
+| State of version 3 | The bytes of the earlier code: all limits stay, `Exact` becomes `Coarse`, the lists are empty. Version 5 and a damaged version 4 count as no state |
 | Sessions per hour | No `Connect` above the limit, also after a relaunch. The scan continues |
 | Stop at every point | The process ends before each call of the core and before each action of two exchanges, in the foreground and with a budget. The server gets each uplink once, the device gets its response, the limits stay. The `Save` is in the step of the ACK: after a stop at this point the uplink reaches the server without the device |
 | Budget | With 5 s left there is no `Connect`. At the end of the budget the core returns `Save` and `Disconnect` for every open session |
@@ -1762,6 +1822,18 @@ Both:
     the estimate of Section 6.4.
 15. Resolution and address filter on a mobile network with IPv6 only.
 16. The whole path with a real device and a real server.
+17. Does iOS deliver `requestLocation()` with the permission "While Using"
+    after a Bluetooth wake-up in the background? Count requests, answers and
+    errors per wake-up. Without a position the sighting goes out without one.
+18. How long does a position take after the pickup, in the foreground and in
+    the background, for both accuracies? The core waits 15 s and drops a
+    position that is older than 30 s.
+19. Does the background task stay alive until the request with the position
+    ended? Compare the positions that the app gave with those that the server
+    got.
+20. Energy of one position request per pickup.
+21. A phone in a vehicle: distance between the reception of the EID and the
+    position. The accuracy does not include it.
 
 ### 9.6. Limits of the present code
 

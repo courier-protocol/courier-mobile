@@ -76,6 +76,7 @@ public final class CourierGateway: @unchecked Sendable {
     private var hasRunTime = false
 
     private var watchers: [UUID: AsyncStream<Status>.Continuation] = [:]
+    private var positionWatchers: [UUID: AsyncStream<Void>.Continuation] = [:]
     private struct Delivery {
         let continuation: CheckedContinuation<Bool, Never>
         /// On the clock of the core.
@@ -117,6 +118,7 @@ public final class CourierGateway: @unchecked Sendable {
     deinit {
         timer.cancel()
         for watcher in watchers.values { watcher.finish() }
+        for watcher in positionWatchers.values { watcher.finish() }
         // The central uses the queue until it stops.
         nonisolated(unsafe) let central = central
         let phone = phone
@@ -172,8 +174,27 @@ public final class CourierGateway: @unchecked Sendable {
         }
     }
 
+    /// One element each time the gateway wants a position. Answer with `setPosition`, also with
+    /// `nil`: in the background the gateway waits up to 15 s for the answer before it ends its run
+    /// time. Without `Limits.location` the stream has no element.
+    public var positionRequests: AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { stream in
+            let id = UUID()
+            stream.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.positionWatchers[id] = nil }
+            }
+            queue.async { self.positionWatchers[id] = stream }
+        }
+    }
+
+    /// The servers that answered a message of this phone in the last 7 days, newest first.
+    /// `Limits.exactServers` can hold these names. Do not write them to a log.
+    public var carriedServers: [String] { onQueue { core.carriedServers(now: .now) } }
+
     /// Gives a position of the app to the gateway, or `nil` if no position is available. The
-    /// gateway drops it unless the user permits it with `Limits.location`.
+    /// gateway drops it unless the user permits it with `Limits.location`, and it drops a position
+    /// that is older than 30 s. `nil` also deletes the positions that wait for a request.
     public func setPosition(_ position: Position?) {
         queue.async { self.received(.position(position: position)) }
     }
@@ -337,6 +358,8 @@ public final class CourierGateway: @unchecked Sendable {
                 }
             case .save(let state):
                 isSaved = save(state)
+            case .requestPosition:
+                for watcher in positionWatchers.values { watcher.yield() }
             }
         }
         if !isSaved { events.insert(contentsOf: [.saveFailed] + notSent, at: 0) }

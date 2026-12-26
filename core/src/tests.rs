@@ -244,7 +244,7 @@ fn random_events() {
     };
     let (mut clock, mut file) = (0, None);
     let mut c = running();
-    let mut seen_actions = [0usize; 6];
+    let mut seen_actions = [0usize; 7];
     let mut last_id = 0;
     for i in 0..150_000 {
         clock += [0, 1, 50, 700, 5_000, 70_000][next(6) as usize] / (1 + next(4));
@@ -323,6 +323,7 @@ fn random_events() {
                     metered_kib_per_day: next(50) as u32,
                     sessions_per_hour: next(2000) as u16,
                     location: [LocationUse::Off, LocationUse::Exact][next(2) as usize],
+                    exact_servers: vec!["a.example.com".into(); next(3) as usize],
                     cache_kib: next(200) as u32,
                     ..enabled()
                 },
@@ -333,6 +334,7 @@ fn random_events() {
                     latitude,
                     longitude: 7.0,
                     accuracy_m: Some(5),
+                    age_ms: next(40_000) as u32,
                 });
                 c.handle(t(clock), Event::Position { position })
             }
@@ -360,6 +362,7 @@ fn random_events() {
                     file = Some(state);
                     5
                 }
+                Action::RequestPosition => 6,
             };
             seen_actions[kind] += 1;
         }

@@ -16,7 +16,8 @@ use courier_gateway::{
 };
 use minicbor::{Decoder, Encoder};
 
-const VERSION: u8 = 3;
+/// Version 3 has no `exact_servers` and no table of carried servers.
+const VERSION: u8 = 4;
 const HASH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +29,8 @@ pub(crate) struct Saved {
     pub totals: Totals,
     pub metered_day: u64,
     pub metered_bytes: u64,
+    /// Servers that answered an uplink, with the day, newest first.
+    pub carried: Vec<(ServerName, u64)>,
 }
 
 type Enc = Encoder<Vec<u8>>;
@@ -45,9 +48,9 @@ pub(crate) fn encode(s: &Saved, now: Instant) -> Vec<u8> {
 }
 
 fn write(e: &mut Enc, s: &Saved, now: Instant) -> Result<(), EncError> {
-    e.array(8)?.u8(VERSION)?.u64(s.unix_s)?;
+    e.array(9)?.u8(VERSION)?.u64(s.unix_s)?;
     let l = &s.limits;
-    e.array(9)?.bool(l.enabled)?.bool(l.background)?;
+    e.array(10)?.bool(l.enabled)?.bool(l.background)?;
     e.bool(l.metered)?.u32(l.metered_kib_per_day)?;
     e.bool(l.only_while_charging)?.u8(l.min_battery_percent)?;
     e.u16(l.sessions_per_hour)?.u8(match l.location {
@@ -56,6 +59,10 @@ fn write(e: &mut Enc, s: &Saved, now: Instant) -> Result<(), EncError> {
         LocationUse::Exact => 2,
     })?;
     e.u32(l.cache_kib)?;
+    e.array(l.exact_servers.len() as u64)?;
+    for n in &l.exact_servers {
+        e.str(n)?;
+    }
 
     e.array(3)?.array(s.cache.names.len() as u64)?;
     for n in &s.cache.names {
@@ -114,6 +121,10 @@ fn write(e: &mut Enc, s: &Saved, now: Instant) -> Result<(), EncError> {
         None => e.null()?,
     };
     e.u64(s.metered_day)?.u64(s.metered_bytes)?;
+    e.array(s.carried.len() as u64)?;
+    for (n, day) in &s.carried {
+        e.array(2)?.str(n.as_str())?.u64(*day)?;
+    }
     Ok(())
 }
 
@@ -170,12 +181,13 @@ fn until(d: &mut Decoder<'_>, now: Instant, max: Duration) -> Option<Instant> {
 }
 
 fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
-    array(d, 8)?;
-    if d.u8().ok()? != VERSION {
-        return None;
-    }
+    let old = match (d.array().ok()??, d.u8().ok()?) {
+        (9, VERSION) => false,
+        (8, 3) => true,
+        _ => return None,
+    };
     let unix_s = d.u64().ok()?;
-    array(d, 9)?;
+    array(d, if old { 9 } else { 10 })?;
     let limits = Limits {
         enabled: d.bool().ok()?,
         background: d.bool().ok()?,
@@ -187,10 +199,16 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
         location: match d.u8().ok()? {
             0 => LocationUse::Off,
             1 => LocationUse::Coarse,
+            // The user of version 3 chose no server.
+            2 if old => LocationUse::Coarse,
             2 => LocationUse::Exact,
             _ => return None,
         },
         cache_kib: d.u32().ok()?,
+        exact_servers: match old {
+            true => Vec::new(),
+            false => list(d, |d| Some(name(d)?.as_str().into()))?,
+        },
     };
     array(d, 3)?;
     let names = list(d, |d| {
@@ -290,6 +308,13 @@ fn read(d: &mut Decoder<'_>, now: Instant) -> Option<Saved> {
         totals,
         metered_day: d.u64().ok()?,
         metered_bytes: d.u64().ok()?,
+        carried: match old {
+            true => Vec::new(),
+            false => list(d, |d| {
+                array(d, 2)?;
+                Some((name(d)?, d.u64().ok()?))
+            })?,
+        },
     })
 }
 
@@ -341,7 +366,8 @@ mod tests {
             unix_s: 1_800_000_000,
             limits: Limits {
                 enabled: true,
-                location: LocationUse::Coarse,
+                location: LocationUse::Exact,
+                exact_servers: vec!["iot.example.com".into()],
                 ..default_limits()
             },
             cache: Snapshot {
@@ -357,7 +383,7 @@ mod tests {
                     msg: vec![3; 300],
                 }],
                 downlinks: vec![SavedDownlink {
-                    name,
+                    name: name.clone(),
                     tags: vec![[4; 8]; 3],
                     msg: vec![5; 20],
                     valid_for: Duration(1000),
@@ -376,6 +402,7 @@ mod tests {
             },
             metered_day: 20_000,
             metered_bytes: 12,
+            carried: vec![(name, 20_000)],
         }
     }
 
@@ -386,6 +413,54 @@ mod tests {
         s.totals.last_sync_unix_s = None;
         s.cache = Snapshot::default();
         assert_eq!(decode(&encode(&s, NOW), NOW), Some(s));
+    }
+
+    /// The file has the bytes that version 3 of this code wrote.
+    #[test]
+    fn reads_a_version_3_state() {
+        let s = decode(include_bytes!("state_v3.bin"), NOW).unwrap();
+        let limits = Limits {
+            enabled: true,
+            background: true,
+            metered: true,
+            metered_kib_per_day: 2048,
+            only_while_charging: true,
+            min_battery_percent: 35,
+            sessions_per_hour: 90,
+            // It was `Exact`.
+            location: LocationUse::Coarse,
+            exact_servers: vec![],
+            cache_kib: 512,
+        };
+        let want = Saved {
+            limits,
+            carried: vec![],
+            ..sample()
+        };
+        assert_eq!(s, want);
+        assert_eq!(decode(&encode(&s, NOW), NOW), Some(s));
+    }
+
+    fn hashed(body: &[u8]) -> Vec<u8> {
+        [&sha256(body)[..HASH], body].concat()
+    }
+
+    #[test]
+    fn rejects_version_5_and_damaged_version_4() {
+        let good = encode(&sample(), NOW)[HASH..].to_vec();
+        assert_eq!(good[..2], [0x89, VERSION]);
+        assert!(decode(&hashed(&good), NOW).is_some());
+        // Another version, and a version with the length of the other one.
+        for head in [[0x89, 5], [0x89, 3], [0x88, 4], [0x88, 2]] {
+            let body = [&head, &good[2..]].concat();
+            assert_eq!(decode(&hashed(&body), NOW), None, "{head:?}");
+        }
+        // Without the last item, and with a name that is not valid.
+        assert_eq!(decode(&hashed(&good[..good.len() - 1]), NOW), None);
+        let at = good.windows(15).position(|w| w == b"iot.example.com");
+        let mut body = good.clone();
+        body[at.unwrap()] = b'/';
+        assert_eq!(decode(&hashed(&body), NOW), None);
     }
 
     #[test]

@@ -197,6 +197,7 @@ switches it on. Mobile data is off unless the app switches it on.
 | `minBatteryPercent` | 20 |
 | `sessionsPerHour` | 60 |
 | `location` | off |
+| `exactServers` (servers that get the exact position) | none |
 | `cacheKib` | 1024 |
 
 The gateway also pauses while the power saving mode of the phone is on.
