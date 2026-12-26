@@ -958,8 +958,8 @@ Facts from a test build on 2026-12-25 (macOS, rustc 1.100.1):
 
 ### 3.12. Changes in the Courier repository
 
-Version 1 needs no change in `courier-gateway`. The branch `mobile-hooks`
-stays equal to `main`.
+The precision per server, the age of a position and `wants_position` are in
+`courier-gateway` (spec 6.2, 6.3). Nothing else needs a change there.
 
 Candidates for later, each small:
 
