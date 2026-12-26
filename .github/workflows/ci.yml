@@ -1,0 +1,69 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The commit of https://codeberg.org/fschuette/courier that the library builds with.
+  COURIER_COMMIT: f82f6364ecd4a3f6ade434ed5fef1597950aee93
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &core
+        name: Check out the core beside this repository
+        run: |
+          git init -q ../courier
+          git -C ../courier fetch -q --depth 1 https://codeberg.org/fschuette/courier "$COURIER_COMMIT"
+          git -C ../courier checkout -q FETCH_HEAD
+      # The test kit builds the C code of the Courier device.
+      - run: sudo apt-get update -q && sudo apt-get install -qy libclang-dev
+      - run: scripts/check.sh
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *core
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: scripts/check-swift.sh
+      - run: scripts/test-apple.sh
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *core
+      - run: sudo apt-get update -q && sudo apt-get install -qy libclang-dev
+      - name: Get Gradle
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfLO https://services.gradle.org/distributions/gradle-9.1.0-bin.zip
+          echo "a17ddd85a26b6a7f5ddb71ff8b05fc5104c0202c6e64782429790c933686c806  gradle-9.1.0-bin.zip" | sha256sum -c
+          unzip -q gradle-9.1.0-bin.zip
+          echo "$RUNNER_TEMP/gradle-9.1.0/bin" >> "$GITHUB_PATH"
+      - name: Tests on the Java virtual machine and type check
+        run: JAVA_HOME="$JAVA_HOME_21_X64" scripts/check-android.sh
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Build the core for Android
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/build-android.sh
+      - name: Build the library and run lint
+        run: cd android && JAVA_HOME="$JAVA_HOME_21_X64" gradle --console=plain :courier-mobile:assembleRelease :courier-mobile:lintRelease
