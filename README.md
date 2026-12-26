@@ -3,7 +3,7 @@
 courier-mobile turns a phone app into a Courier gateway. Courier is an open
 protocol: Bluetooth devices send end-to-end encrypted messages through any
 nearby gateway to their server. The protocol and its Rust implementation are
-at <https://codeberg.org/fschuette/courier>.
+at <https://github.com/courier-protocol/courier>.
 
 This repository is a library. It is not an app and it has no user interface.
 It consists of:
@@ -85,7 +85,7 @@ The Courier repository must be beside this one, in a directory with the name
 `courier-mobile`.
 
 ```sh
-git clone https://codeberg.org/fschuette/courier courier
+git clone https://github.com/courier-protocol/courier courier
 cd courier-mobile
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 scripts/build-apple.sh

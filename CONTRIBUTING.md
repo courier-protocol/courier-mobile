@@ -27,7 +27,7 @@ The library is experimental. Open an issue before a large change.
 | `scripts/check-android.sh` | JDK 17 or later, Gradle 9.1 or later | Tests on a Java virtual machine, type check |
 
 `.github/workflows/ci.yml` runs them. It takes the Courier repository from
-<https://codeberg.org/fschuette/courier> at a fixed commit. Change the commit
+<https://github.com/courier-protocol/courier> at a fixed commit. Change the commit
 in the workflow when the library needs a newer core. The workflow never ran.
 
 ## License

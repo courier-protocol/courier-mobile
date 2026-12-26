@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The commit of https://codeberg.org/fschuette/courier that the library builds with.
+  # The commit of https://github.com/courier-protocol/courier that the library builds with.
   COURIER_COMMIT: 8617c3ff4f4fc723a504ffecb6d572386c5da652
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
         name: Check out the core beside this repository
         run: |
           git init -q ../courier
-          git -C ../courier fetch -q --depth 1 https://codeberg.org/fschuette/courier "$COURIER_COMMIT"
+          git -C ../courier fetch -q --depth 1 https://github.com/courier-protocol/courier "$COURIER_COMMIT"
           git -C ../courier checkout -q FETCH_HEAD
       # The test kit builds the C code of the Courier device.
       - run: sudo apt-get update -q && sudo apt-get install -qy libclang-dev
