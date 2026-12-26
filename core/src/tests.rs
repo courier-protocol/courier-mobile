@@ -337,6 +337,7 @@ fn random_events() {
                 last_id = 0;
                 c.handle(t(clock), Event::Phone { state: phone() })
             }
+            37 => c.handle(t(clock), Event::SaveFailed),
             _ => c.handle(t(clock), Event::Tick),
         };
         for a in step.actions {

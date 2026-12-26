@@ -126,6 +126,9 @@ pub enum Event {
         /// failure. The data counter for metered networks uses it.
         received_bytes: u64,
     },
+    /// The state file could not be written. After a failed `Action::Save` the adapter executes no
+    /// `Action::Write` of the same step, and this is its next event. The core tries again.
+    SaveFailed,
     /// Position from the app, or `None` if no position is available. Without effect if the user
     /// did not allow location.
     Position {
@@ -233,7 +236,8 @@ pub enum Action {
     Disconnect { peer: String },
     /// Runs one HTTP exchange.
     Http { id: u64, request: HttpRequest },
-    /// Writes the state file before the next action. An empty `state` deletes it.
+    /// Writes the state file before the next action. An empty `state` deletes it. See
+    /// `Event::SaveFailed` for a failure.
     Save { state: Vec<u8> },
 }
 
@@ -329,6 +333,9 @@ pub enum PauseReason {
     Battery,
     NotCharging,
     PowerSaver,
+    /// The phone cannot store messages, for example because its storage is full. The gateway takes
+    /// no messages from devices. It tries again every 10 s.
+    Storage,
     /// The app is in the background, and the limits or the discovery format do not allow it.
     Background,
 }

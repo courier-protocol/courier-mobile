@@ -398,6 +398,58 @@ fn metered_bytes_survive_a_stop_during_a_request() {
     assert_eq!(w.status().metered_bytes_today, used);
 }
 
+/// Without the file the gateway must not tell a device that it has the message.
+#[test]
+fn no_ack_while_the_file_is_not_writable() {
+    let writes = |w: &World| w.count(|a| matches!(a, Action::Write { .. }));
+    for in_background in [false, true] {
+        let mut w = match in_background {
+            true => budget(3_600_000),
+            false => World::running(),
+        };
+        w.run(20_000);
+        w.uplink(0, b"x");
+        w.save_fails = true;
+        if in_background {
+            // The step of the first ACK has the save that fails.
+            w.run(MINUTE);
+        } else {
+            // The file fails before the device connects.
+            w.limits(|l| l.sessions_per_hour = 50);
+        }
+        assert_eq!(w.status().pause, Some(PauseReason::Storage));
+        assert!(!scanning(&w) && w.status().open_sessions == 0);
+        let (before, saves) = (writes(&w), w.count(is_save));
+        w.run(10 * MINUTE);
+        assert_eq!((writes(&w), w.status().state), (before, RunState::Paused));
+        // One attempt every 10 s.
+        assert_eq!(w.count(is_save) - saves, 60);
+        assert!(w.server().received().is_empty());
+        w.save_fails = false;
+        w.run(10_002);
+        assert_eq!(w.status().state, RunState::Running);
+        assert!(w.run_until(30 * MINUTE, |w| w.answered(0, b"x")));
+        assert_eq!(w.server().received(), [b"x"]);
+        w.restart();
+        assert!(w.core.as_ref().unwrap().limits().enabled);
+    }
+}
+
+/// Stored messages still go out, and the end of the work does not wait for the file.
+#[test]
+fn a_file_that_is_not_writable_does_not_stop_the_requests() {
+    let mut w = budget(3_600_000);
+    w.phone(|p| p.network = NetworkState::Offline);
+    w.uplink(0, b"x");
+    assert!(w.run_until(MINUTE, |w| w.status().stored_uplinks == 1));
+    w.in_range = false;
+    w.save_fails = true;
+    w.phone(|p| p.network = NetworkState::Unmetered);
+    assert!(w.run_until(MINUTE, |w| w.status().stored_uplinks == 0));
+    assert!(w.run_until(1_000, |w| w.step.as_ref().unwrap().idle));
+    assert_eq!(w.status().pause, Some(PauseReason::Storage));
+}
+
 // --- Short run time -----------------------------------------------------------------------------
 
 /// A world on Android in the background with `ms` of run time.

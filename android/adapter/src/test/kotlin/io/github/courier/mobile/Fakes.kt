@@ -101,6 +101,8 @@ class SimRadio(private val queue: SerialQueue, private val device: SimDevice?) :
         private set
     var connects = 0
         private set
+    var writes = 0
+        private set
 
     override fun start(report: (Event) -> Unit) {
         this.report = report
@@ -153,6 +155,7 @@ class SimRadio(private val queue: SerialQueue, private val device: SimDevice?) :
     }
 
     override fun write(peer: String, frame: ByteArray) {
+        writes++
         if (peer != this.peer) return
         received(peer, device!!.write(monoMs(), frame))
         queue.post { report(Event.WritesDone(peer)) }

@@ -3,6 +3,7 @@
 package io.github.courier.mobile
 
 import io.github.courier.mobile.core.AppState
+import io.github.courier.mobile.core.Action
 import io.github.courier.mobile.core.Event
 import io.github.courier.mobile.core.GatewayCore
 import io.github.courier.mobile.core.GatewayCoreInterface
@@ -21,6 +22,7 @@ import io.github.courier.mobile.testkit.SimServer
 import io.github.courier.mobile.testkit.TlsServer
 import io.github.courier.mobile.testkit.pair
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -56,12 +58,12 @@ class GatewayTest {
         device: SimDevice? = this.device,
         transport: Transport = SimTransport(server),
         configuration: Configuration = Configuration(),
+        store: Store = FileStore(directory),
         makeCore: (Options, ByteArray?, Timestamp) -> GatewayCoreInterface = ::GatewayCore,
     ): Phone {
         val queue = ThreadQueue().also(queues::add)
         val radio = SimRadio(queue, device)
         val sensors = FakeSensors(state)
-        val store = FileStore(directory)
         val parts = PlatformParts(queue, clock, radio, transport, store, sensors, makeCore)
         val gateway = CourierGateway(configuration, parts).also(open::add)
         return Phone(gateway, queue, radio, sensors)
@@ -221,6 +223,45 @@ class GatewayTest {
         p.gateway.setLimits { it.copy(enabled = true) }
         await("a call that returns a step") { p.queue.sync { ticks } == 1 }
         assertEquals(RunState.FAULT, p.gateway.status.value.state)
+    }
+
+    /** A device must not get an ACK if the phone could not store its message. */
+    @Test
+    fun noAckAfterAFailedSave() {
+        var fails = false
+        val after = mutableListOf<Event>()
+        val file = FileStore(directory)
+        val store = object : Store by file {
+            override fun write(state: ByteArray) {
+                if (fails) throw IOException("no space")
+                file.write(state)
+            }
+        }
+        // A save that fails before the first frame. The real core does this in the background.
+        val core = { options: Options, saved: ByteArray?, now: Timestamp ->
+            val real = GatewayCore(options, saved, now)
+            object : GatewayCoreInterface by real {
+                override fun handle(now: Timestamp, event: Event): Step {
+                    if (fails) after += event
+                    val step = real.handle(now, event)
+                    if (after.isNotEmpty() || step.actions.none { it is Action.Write }) return step
+                    fails = true
+                    return step.copy(actions = listOf(Action.Save(byteArrayOf(1))) + step.actions)
+                }
+            }
+        }
+        val p = process(store = store, makeCore = core)
+        assertTrue(device.uplink(monoMs(), message))
+        p.gateway.setLimits { it.copy(enabled = true) }
+        await("pause") { p.gateway.status.value.pause == PauseReason.STORAGE }
+        p.queue.sync {
+            assertEquals(Event.SaveFailed, after.first())
+            assertEquals(0, p.radio.writes)
+            assertNull(p.radio.plan)
+            fails = false
+        }
+        // The gateway tries again after 10 s.
+        await("another attempt") { p.gateway.status.value.state == RunState.RUNNING }
     }
 
     @Test

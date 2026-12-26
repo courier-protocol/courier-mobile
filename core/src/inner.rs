@@ -20,7 +20,8 @@ use std::hash::{BuildHasher, Hasher};
 
 /// CoreBluetooth ends no connection attempt on its own.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest time between a change of the content and the save.
+/// Longest time between a change of the content and the save. Also the time from a save that failed
+/// to the next attempt.
 const SAVE_DELAY: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// An exchange without a result from the adapter. The state machine uses the same time.
@@ -144,6 +145,11 @@ pub(crate) struct Inner {
     /// An entry of the saved file expires at this time. The core writes the file again then.
     purge_at: Option<Instant>,
     limits_unsaved: bool,
+    /// The file is not writable. The gateway takes no messages, because an ACK says that the phone
+    /// keeps the message.
+    save_failed: bool,
+    /// A save after a failure went out. The next call of the adapter tells its result.
+    save_unconfirmed: bool,
 
     /// Values of one step.
     acked: bool,
@@ -228,6 +234,8 @@ impl Inner {
             save_now: false,
             purge_at: None,
             limits_unsaved: false,
+            save_failed: false,
+            save_unconfirmed: false,
             acked: false,
             changed: false,
             shown: None,
@@ -279,6 +287,7 @@ impl Inner {
             return Step::empty();
         }
         self.begin(now);
+        self.save_result(event == Event::SaveFailed);
         #[cfg(test)]
         assert!(!self.panic_next, "panic of a test");
         let mut out = Vec::new();
@@ -338,6 +347,8 @@ impl Inner {
                 result,
                 received_bytes,
             } => self.on_http(id, result, received_bytes, &mut out),
+            // `save_result` has the effect.
+            Event::SaveFailed => {}
             Event::Position { position } => {
                 self.position = position
                     .filter(|_| self.limits.location != LocationUse::Off)
@@ -355,6 +366,7 @@ impl Inner {
             return self.save_in_fault();
         }
         self.begin(now);
+        self.save_result(false);
         let mut out = Vec::new();
         if self.limits.location == LocationUse::Off {
             self.position = None;
@@ -381,6 +393,7 @@ impl Inner {
             return step;
         }
         self.begin(now);
+        self.save_result(false);
         let mut out = Vec::new();
         self.end_links(&mut out);
         self.replace_gateway();
@@ -483,6 +496,19 @@ impl Inner {
         self.guard.prune(self.now);
     }
 
+    /// The adapter reports a failure as the next event. Any other call means that the save worked.
+    fn save_result(&mut self, failed: bool) {
+        if failed {
+            self.save_failed = true;
+            self.limits_unsaved = true;
+            self.mark_dirty();
+            self.save_at = Some(self.now.plus(SAVE_DELAY));
+        } else if self.save_unconfirmed {
+            self.save_failed = false;
+        }
+        self.save_unconfirmed = false;
+    }
+
     fn finish(&mut self, mut out: Vec<Action>) -> Step {
         let now = self.now;
         self.end_late_attempts(&mut out);
@@ -508,7 +534,7 @@ impl Inner {
             actions: out,
             wake_at_mono_ms: self.wake_at().map(|t| t.max(now.plus(Duration(1))).0),
             status_changed: changed || self.changed,
-            idle: quiet && !self.dirty,
+            idle: quiet && (!self.dirty || self.save_failed),
         }
     }
 
@@ -542,6 +568,7 @@ impl Inner {
         add(self.exchanges.values().map(|x| x.deadline).min());
         add(self.save_at);
         add(self.purge_at);
+        add(self.save_unconfirmed.then_some(now));
         for before in [LAST_REQUEST, LAST_SAVE] {
             add(self.before_suspend(before).filter(|t| !now.reached(*t)));
         }
@@ -587,6 +614,9 @@ impl Inner {
         }
         if let Some(r) = self.power_pause() {
             return Some(r);
+        }
+        if self.save_failed {
+            return Some(PauseReason::Storage);
         }
         let platform = self.options.platform;
         let background = p.app == AppState::Background
@@ -1062,13 +1092,14 @@ impl Inner {
         let has_budget = self.suspend_at.is_some();
         forced
             || self.now.reached(at)
-            || (has_budget && (self.acked || quiet || self.is_late(LAST_SAVE)))
+            || (has_budget && !self.save_failed && (self.acked || quiet || self.is_late(LAST_SAVE)))
     }
 
     fn save(&mut self) -> Action {
         self.dirty = false;
         self.save_at = None;
         self.limits_unsaved = false;
+        self.save_unconfirmed = self.save_failed;
         let cache = self.gateway.snapshot(self.now);
         self.purge_at = first_expiry(&cache, self.now);
         Action::Save {

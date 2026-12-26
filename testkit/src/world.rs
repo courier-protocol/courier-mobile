@@ -63,6 +63,8 @@ pub struct World {
     pub connect_hangs: bool,
     /// Requests give no result.
     pub server_hangs: bool,
+    /// The state file is not writable.
+    pub save_fails: bool,
 
     /// The process ends at this point. A point is before each call of the core and before each
     /// action.
@@ -107,6 +109,7 @@ impl World {
             on_request: None,
             connect_hangs: false,
             server_hangs: false,
+            save_fails: false,
             kill_at: None,
             points: 0,
             process: 0,
@@ -229,6 +232,7 @@ impl World {
         self.wake = step.wake_at_mono_ms;
         self.step = Some(step.clone());
         let mut written = Vec::new();
+        let mut failed = false;
         for a in step.actions {
             if !self.point() {
                 return;
@@ -241,6 +245,10 @@ impl World {
                         self.push(CONNECT_MS, Ev::Ready(self.process, peer));
                     }
                 }
+                Action::Write { .. } if failed => {
+                    self.log.pop();
+                }
+                Action::Save { .. } if self.save_fails => failed = true,
                 Action::Write { peer, frame } => {
                     if let Some(id) = self.link(&peer) {
                         self.push(FRAME_MS, Ev::ToDevice(id, frame));
@@ -262,6 +270,9 @@ impl World {
                 }
                 Action::Save { state } => self.file = (!state.is_empty()).then_some(state),
             }
+        }
+        if failed && self.core.is_some() {
+            self.event(Event::SaveFailed);
         }
         written.dedup();
         for peer in written {

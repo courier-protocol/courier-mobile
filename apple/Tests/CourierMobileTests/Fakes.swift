@@ -88,9 +88,11 @@ final class SimCentral: Central, @unchecked Sendable {
     private var _starts = 0
     private var _stops = 0
     private var _cancels = 0
+    private var _writes = 0
     /// Connection attempts have no result.
     let isSilent: Bool
     var cancels: Int { lock.withLock { _cancels } }
+    var writes: Int { lock.withLock { _writes } }
     var starts: Int { lock.withLock { _starts } }
     var stops: Int { lock.withLock { _stops } }
 
@@ -150,6 +152,8 @@ final class SimCentral: Central, @unchecked Sendable {
         connected = nil
     }
 
+    fileprivate func countWrite() { lock.withLock { _writes += 1 } }
+
     fileprivate func deliver(_ out: DeviceOutput, to p: SimPeripheral) {
         for frame in out.frames { radio?.received(frame, from: p.peer) }
         guard out.disconnect, connected === p else { return }
@@ -180,6 +184,7 @@ final class SimPeripheral: Peripheral, @unchecked Sendable {
     let largestWrite = 182
     func subscribe(service: String, characteristic: String) { central.subscribe(self) }
     func write(_ frame: Data) {
+        central.countWrite()
         central.deliver(central.device.write(nowMs: central.now, frame: frame), to: self)
     }
 }
@@ -249,5 +254,58 @@ struct SilentTransport: Transport {
     func exchange(_ request: HttpRequest, metered: Bool) async -> (HttpResult, received: UInt64) {
         try? await Task.sleep(for: .seconds(100))
         return (.failed, 0)
+    }
+}
+
+/// The core, with a save before the first frames to a device. The real core does this in the
+/// background with a discovery format that this version does not have on iOS.
+final class SavingCore: GatewayCoreProtocol, @unchecked Sendable {
+    private let core: GatewayCore
+    // On the queue of the gateway only.
+    private let prepare: () -> Void
+    private let lock = NSLock()
+    private var _eventsAfterTheSave: [Event] = []
+    private var isSaved = false
+    var eventsAfterTheSave: [Event] { lock.withLock { _eventsAfterTheSave } }
+
+    init(_ core: GatewayCore, prepare: @escaping () -> Void) {
+        self.core = core
+        self.prepare = prepare
+    }
+
+    func handle(now: Timestamp, event: Event) -> Step {
+        lock.withLock { if isSaved { _eventsAfterTheSave.append(event) } }
+        var step = core.handle(now: now, event: event)
+        let hasWrite = step.actions.contains { if case .write = $0 { true } else { false } }
+        if hasWrite, !isSaved {
+            prepare()
+            lock.withLock { isSaved = true }
+            step.actions.insert(.save(state: Data([1])), at: 0)
+        }
+        return step
+    }
+    func erase(now: Timestamp) -> Step { core.erase(now: now) }
+    func limits() -> Limits { core.limits() }
+    func setLimits(now: Timestamp, limits: Limits) -> Step {
+        core.setLimits(now: now, limits: limits)
+    }
+    func status(now: Timestamp) -> Status { core.status(now: now) }
+}
+
+/// Keeps the core that the gateway created last.
+final class Cores: @unchecked Sendable {
+    private let lock = NSLock()
+    private let wrap: (GatewayCore) -> SavingCore
+    private var _last: SavingCore?
+    var last: SavingCore? { lock.withLock { _last } }
+
+    init(_ wrap: @escaping (GatewayCore) -> SavingCore) { self.wrap = wrap }
+
+    @Sendable func make(_ options: Options, _ saved: Data?, _ now: Timestamp)
+        -> any GatewayCoreProtocol
+    {
+        let core = wrap(GatewayCore(options: options, saved: saved, now: now))
+        lock.withLock { _last = core }
+        return core
     }
 }

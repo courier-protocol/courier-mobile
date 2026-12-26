@@ -227,24 +227,26 @@ public class CourierGateway @CourierPlatformApi constructor(
     }
 
     private fun execute(step: Step) {
+        var saved = true
         for (action in step.actions) {
             when (action) {
                 is Action.Save -> try {
                     store.write(action.state)
                 } catch (_: java.io.IOException) {
-                    // The messages stay in memory. A device offers an uplink again until it has
-                    // a response, and the next save writes the whole state.
+                    saved = false
                 }
                 is Action.Scan -> radio.scan(action.plan)
                 is Action.Connect ->
                     radio.connect(action.peer, action.serviceUuid, action.characteristicUuid)
-                is Action.Write -> radio.write(action.peer, action.frame)
+                // An ACK says that the phone keeps the message.
+                is Action.Write -> if (saved) radio.write(action.peer, action.frame)
                 is Action.Disconnect -> radio.disconnect(action.peer)
                 is Action.Http -> transport.exchange(action.request) { result, received ->
                     queue.post { send(Event.Http(action.id, result, received)) }
                 }
             }
         }
+        if (!saved) calls.addFirst { core.handle(clock.now(), Event.SaveFailed) }
         cancelTimer?.invoke()
         cancelTimer = step.wakeAtMonoMs?.let { at ->
             queue.schedule((at.toLong() - now()).coerceAtLeast(0)) { send(Event.Tick) }

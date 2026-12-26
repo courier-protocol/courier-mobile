@@ -311,6 +311,7 @@ public final class CourierGateway: @unchecked Sendable {
     }
 
     private func execute(_ step: Step) {
+        var isSaved = true
         for action in step.actions {
             switch action {
             case .scan(let plan):
@@ -318,15 +319,17 @@ public final class CourierGateway: @unchecked Sendable {
             case .connect(let peer, let service, let characteristic):
                 radio?.connect(peer, service: service, characteristic: characteristic)
             case .write(let peer, let frame):
-                radio?.write(frame, to: peer)
+                // An ACK says that the phone keeps the message.
+                if isSaved { radio?.write(frame, to: peer) }
             case .disconnect(let peer):
                 radio?.disconnect(peer)
             case .http(let id, let request):
                 exchange(id, request)
             case .save(let state):
-                save(state)
+                isSaved = save(state)
             }
         }
+        if !isSaved { events.insert(.saveFailed, at: 0) }
         isIdle = step.idle
         let now = Timestamp.now.monoMs
         if let wake = step.wakeAtMonoMs {
@@ -357,9 +360,16 @@ public final class CourierGateway: @unchecked Sendable {
         }
     }
 
-    private func save(_ state: Data) {
-        guard isLoaded else { return }
-        do { try file.write(state) } catch { log.error("The state file is not writable") }
+    /// False if the file could not be written.
+    private func save(_ state: Data) -> Bool {
+        guard isLoaded else { return true }
+        do {
+            try file.write(state)
+            return true
+        } catch {
+            log.error("The state file is not writable")
+            return false
+        }
     }
 
     // MARK: Run time in the background

@@ -242,6 +242,27 @@ struct GatewayTests {
         #expect(saved.status(now: .now).storedUplinks == 1)
     }
 
+    /// A device must not get an ACK if the phone could not store its message.
+    @Test func noFrameAfterAFailedSave() async throws {
+        let directory = setup.file.directory.path
+        let protect: @Sendable (Int) -> Void = {
+            try? FileManager.default.setAttributes([.posixPermissions: $0], ofItemAtPath: directory)
+        }
+        let cores = Cores { core in SavingCore(core) { protect(0o500) } }
+        let gateway = CourierGateway(
+            configuration: .init(), file: setup.file, central: setup.central,
+            transport: setup.transport, phone: setup.phone, makeCore: cores.make)
+        gateway.setLimits { $0.enabled = true }
+        setup.send("not stored")
+        try await wait("no pause") { gateway.status.pause == .storage }
+        #expect(cores.last?.eventsAfterTheSave.first == .saveFailed)
+        #expect(setup.central.writes == 0 && gateway.status.openSessions == 0)
+        protect(0o700)
+        // The gateway tries again after 10 s. The device waits before it connects again.
+        try await wait("not running again") { gateway.status.state == .running }
+        #expect(setup.central.writes == 0)
+    }
+
     @Test func fileProperties() throws {
         let store = setup.file
         #expect(try store.read() == nil)
