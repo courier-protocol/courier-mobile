@@ -1,12 +1,15 @@
 //! Table of the peripherals: the identifier of the platform, the handle for the state machine,
 //! and the connection.
 
-use courier_gateway::{BleAddr, ConnId, Eid, Instant};
-use std::collections::BTreeMap;
+use courier_gateway::{BleAddr, ConnId, Duration, Eid, Instant};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const PEERS_MAX: usize = 512;
 /// A UUID has 36 characters.
 const PEER_TEXT_MAX: usize = 64;
+/// A device in range is heard within this time. The protocol permits an advertising interval of up
+/// to 10.24 s (spec 4.1).
+const RANGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Link {
@@ -21,6 +24,7 @@ pub(crate) struct Peer {
     pub link: Link,
     /// EID of the last advertisement before the connection.
     pub eid: Eid,
+    seen_at: Instant,
     used: u64,
 }
 
@@ -33,7 +37,7 @@ pub(crate) struct Peers {
 impl Peers {
     /// The entry of a peripheral that advertised `eid`. Removes the least recently used entry
     /// without a connection if the table is full. `None`: the identifier is too long.
-    pub fn seen(&mut self, peer: &str, eid: Eid) -> Option<&mut Peer> {
+    pub fn seen(&mut self, peer: &str, eid: Eid, now: Instant) -> Option<&mut Peer> {
         if peer.is_empty() || peer.len() > PEER_TEXT_MAX {
             return None;
         }
@@ -50,12 +54,14 @@ impl Peers {
                 addr: BleAddr([b[2], b[3], b[4], b[5], b[6], b[7]]),
                 link: Link::None,
                 eid,
+                seen_at: now,
                 used: n,
             };
             self.map.insert(peer.into(), new);
         }
         let p = self.map.get_mut(peer)?;
         p.used = n;
+        p.seen_at = now;
         if p.link == Link::None {
             p.eid = eid;
         }
@@ -92,6 +98,21 @@ impl Peers {
     pub fn open(&self) -> usize {
         let open = |p: &&Peer| matches!(p.link, Link::Open(_));
         self.map.values().filter(open).count()
+    }
+
+    /// Devices with a connection or a recent advertisement. A device keeps its EID when it changes
+    /// its address, so it counts once.
+    pub fn in_range(&self, now: Instant) -> usize {
+        let near =
+            |p: &&Peer| matches!(p.link, Link::Open(_)) || !now.reached(p.seen_at.plus(RANGE));
+        let eids: BTreeSet<_> = self.map.values().filter(near).map(|p| p.eid).collect();
+        eids.len()
+    }
+
+    /// The next time at which `in_range` can become smaller.
+    pub fn range_ends(&self, now: Instant) -> Option<Instant> {
+        let ends = self.map.values().map(|p| p.seen_at.plus(RANGE));
+        ends.filter(|t| !now.reached(*t)).min()
     }
 
     #[cfg(test)]

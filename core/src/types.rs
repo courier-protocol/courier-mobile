@@ -305,6 +305,10 @@ pub struct Status {
     /// The limit `sessions_per_hour` is reached. The scan continues without connections.
     pub session_limit_reached: bool,
     pub open_sessions: u32,
+    /// Devices of the protocol that the phone heard in the last 30 s, or that are connected. 0
+    /// while the gateway does not scan. A device that changes its identifier can count twice for
+    /// this time.
+    pub devices_in_range: u32,
     pub stored_uplinks: u32,
     pub stored_downlinks: u32,
     /// Bytes of the stored messages.

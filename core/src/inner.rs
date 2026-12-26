@@ -106,6 +106,7 @@ struct Shown {
     scanning: bool,
     session_limit_reached: bool,
     open_sessions: usize,
+    devices_in_range: usize,
     metered_bytes: u64,
     totals: Totals,
 }
@@ -428,6 +429,7 @@ impl Inner {
             scanning: shown.scanning,
             session_limit_reached: shown.session_limit_reached,
             open_sessions: shown.open_sessions as u32,
+            devices_in_range: shown.devices_in_range as u32,
             stored_uplinks: s.uplinks.len() as u32,
             stored_downlinks: s.downlinks.len() as u32,
             stored_bytes: bytes as u32,
@@ -472,6 +474,7 @@ impl Inner {
             scanning: false,
             session_limit_reached: false,
             open_sessions: 0,
+            devices_in_range: 0,
             stored_uplinks: 0,
             stored_downlinks: 0,
             stored_bytes: 0,
@@ -551,6 +554,10 @@ impl Inner {
             scanning: self.plan.is_some(),
             session_limit_reached: self.session_limit_reached(),
             open_sessions: self.peers.open(),
+            devices_in_range: match self.plan {
+                Some(_) => self.peers.in_range(self.now),
+                None => 0,
+            },
             metered_bytes: self.metered_bytes,
             totals: self.totals.clone(),
         }
@@ -566,6 +573,9 @@ impl Inner {
             }
         }
         add(self.exchanges.values().map(|x| x.deadline).min());
+        if self.plan.is_some() {
+            add(self.peers.range_ends(now));
+        }
         add(self.save_at);
         add(self.purge_at);
         add(self.save_unconfirmed.then_some(now));
@@ -736,7 +746,7 @@ impl Inner {
         let Some((profile, payload)) = self.discovery.read(seen) else {
             return;
         };
-        let Some(p) = self.peers.seen(peer, payload.eid) else {
+        let Some(p) = self.peers.seen(peer, payload.eid, self.now) else {
             return;
         };
         let (addr, free) = (p.addr, p.link == Link::None);

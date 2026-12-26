@@ -450,6 +450,43 @@ fn a_file_that_is_not_writable_does_not_stop_the_requests() {
     assert_eq!(w.status().pause, Some(PauseReason::Storage));
 }
 
+#[test]
+fn the_status_counts_the_devices_in_range() {
+    let mut w = World::running();
+    w.run(5_000);
+    assert_eq!(w.status().devices_in_range, 1);
+    w.add_device(NAME);
+    w.run(5_000);
+    assert_eq!(w.status().devices_in_range, 2);
+    // A long time with new addresses and identifiers.
+    for _ in 0..12 {
+        w.run(5 * MINUTE);
+        assert!((2..=4).contains(&w.status().devices_in_range));
+    }
+    // The adapter hears of the end: a step at the right time changes the status.
+    w.in_range = false;
+    w.run(29_000);
+    assert!(w.status().devices_in_range >= 2);
+    w.run(2_000);
+    assert_eq!(w.status().devices_in_range, 0);
+    assert!(w.step.as_ref().unwrap().status_changed);
+    // Other devices do not count.
+    let peer = "other".to_string();
+    w.event(Event::Discovered {
+        peer,
+        service_uuids: vec![],
+        service_data: vec![],
+        rssi: None,
+        connectable: Some(true),
+    });
+    assert_eq!(w.status().devices_in_range, 0);
+    w.in_range = true;
+    w.run(5_000);
+    assert_eq!(w.status().devices_in_range, 2);
+    w.limits(|l| l.enabled = false);
+    assert_eq!(w.status().devices_in_range, 0);
+}
+
 // --- Short run time -----------------------------------------------------------------------------
 
 /// A world on Android in the background with `ms` of run time.
