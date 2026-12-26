@@ -27,22 +27,21 @@ It consists of:
   calls an interim profile.
 - The Android library was never built with an Android SDK and never ran.
 - The interface can change.
-- A review found defects that are not corrected (next section).
+- A review found defects. They are corrected and have tests on a computer
+  only (next section).
 
 ## Known defects
 
-[docs/design.md](docs/design.md), Section 9.6, has the details.
+No known defect is open. [docs/design.md](docs/design.md), Section 9.6, lists
+the limits that stay. The most important ones:
 
-- The limit `meteredKibPerDay` does not hold against a server that sends
-  large or padded responses. The counter does not count all received bytes.
-  In a simulation a server could send about 20 times the limit.
-- After a restart of the app the gateway does not wait for the time that a
-  server asked for with `Retry-After`. It sends one request at once to every
-  server with stored messages.
-- After an internal error in the status call the gateway does not stop the
-  scan and does not end open connections.
-- iOS: if `setLimits` runs while the state file is not readable, the stored
-  messages and the stored limits are lost.
+- The counter for mobile data does not have the headers of TCP and IP and
+  repeated packets. It was not compared with the count of an operator.
+- After a restart of the app the phone can connect to the same device within
+  60 s if the device advertises another identifier.
+- Without a time limit of the system the state file is written up to 10 s
+  after the gateway accepted a message. If the process ends in this time, the
+  gateway loses the message. The device offers it again.
 
 ## What is measured and what is not
 
@@ -51,13 +50,13 @@ Xcode 27.2). Other builds ran at the same time.
 
 | What | Result |
 |------|--------|
-| `scripts/check.sh` | Passed. 55 Rust tests passed, 1 ignored (the measurement below) |
-| `scripts/test-apple.sh` | Passed. 24 Swift tests on macOS and 24 in the iOS 27.0 simulator |
-| `scripts/check-android.sh` | Passed. 31 tests on a Java virtual machine (JDK 21), and a type check of the Android classes. No Android SDK |
+| `scripts/check.sh` | Passed. 66 Rust tests passed, 1 ignored (the measurement below) |
+| `scripts/test-apple.sh` | Passed. 32 Swift tests on macOS and 32 in the iOS 27.0 simulator |
+| `scripts/check-android.sh` | Passed. 37 tests on a Java virtual machine (JDK 21), and a type check of the Android classes. No Android SDK |
 | Example app | Starts in the iOS 27.0 simulator with the gateway off |
-| Discoveries that the core handles per second (release build) | 585006 with 20 devices, 75841 with a new EID each time |
-| Executable of the example app (release, arm64 simulator, with the ad hoc signature) | 1.3 MB |
-| Static library per Apple target, before the link step | 20 MB |
+| Discoveries that the core handles per second (release build) | 498279 with 20 devices, 63711 with a new EID each time |
+| Executable of the example app (release, arm64 simulator, with the ad hoc signature) | 1.4 MB |
+| Static library per Apple target, before the link step | 21 MB |
 
 Not measured and not tested:
 

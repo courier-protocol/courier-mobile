@@ -78,8 +78,9 @@ knows it".
 > Forwarding also works without Wi-Fi. It uses at most about [1] MB of mobile
 > data per day.
 
-The library estimates the data use. A response of a server can exceed the
-limit by a small amount (`docs/design.md`, Section 6.4).
+The library counts the received bytes and estimates a part of the sent ones.
+The headers of the network packets are not in the count
+(`docs/design.md`, Section 6.4).
 
 ### Delete
 

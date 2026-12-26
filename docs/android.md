@@ -27,7 +27,9 @@ API 30.
 **Android 12 and later: the app must add one of two declarations.** Without
 one of them Android gives no scan results to the app
 ([Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions),
-read on 2026-12-26). The library cannot detect this: its status is `Running`.
+read on 2026-12-26). The library reads the merged manifest. If both are
+missing, its status is `Paused` with the reason `BLUETOOTH_NOT_DECLARED`. This
+is an error of the app. The user cannot correct it.
 
 If the app never sends a position (`LocationUse.OFF`) and does not use scan
 results for location in another way:
@@ -56,7 +58,8 @@ activity.requestPermissions(
 )
 ```
 
-Without them the status is `Paused` with the reason `BLUETOOTH_DENIED`.
+Without them the status is `Paused` with the reason `BLUETOOTH_DENIED`. This
+also applies to `ACCESS_FINE_LOCATION` if the app needs it.
 
 ## Create the gateway
 
@@ -86,6 +89,12 @@ gateway.status.collect {
     println("${it.state} ${it.pause} ${it.storedUplinks} ${it.totals.uplinksForwarded}")
 }
 ```
+
+`it.devicesInRange` is the number of Courier devices that the phone heard in the
+last 30 s.
+
+`meteredKibPerDay` below 70 permits no request. The gateway starts a request
+only if the largest possible answer fits into the rest of the day.
 
 `Limits`, `LocationUse`, `Position` and `Status` are in the package
 `io.github.courier.mobile.core`.

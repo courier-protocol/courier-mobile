@@ -55,9 +55,12 @@ Rules for the app:
   permissions again then.
 - Android 12 and later: declare `BLUETOOTH_SCAN` with the flag
   `neverForLocation`, or declare and ask for `ACCESS_FINE_LOCATION`. Without
-  one of the two Android gives no scan results (`docs/android.md`).
+  one of the two Android gives no scan results, and the status is
+  `Paused(BluetoothNotDeclared)` (`docs/android.md`).
 - Android 10 and 11: declare and ask for `ACCESS_FINE_LOCATION`. The library
-  does not declare it. Without it the status is `Paused(BluetoothDenied)`.
+  does not declare it. Without the declaration the status is
+  `Paused(BluetoothNotDeclared)`, without the permission
+  `Paused(BluetoothDenied)`.
 - The library starts no foreground service. An app that wants a gateway with
   the screen off needs its own service of the type `connectedDevice`, and
   `Limits.background`.
@@ -93,5 +96,5 @@ and needs the opt-in `CourierPlatformApi`.
 - The limits of 5 scan starts in 30 s and of 30 min per scan come from
   reports, not from documentation.
 - No retry after GATT error 133. The core sees a failed attempt.
-- OkHttp can repeat a request on a new connection if a reused connection
-  fails.
+- The transport uses a relay on the loopback interface to count the received
+  bytes (`docs/design.md`, Section 6.2). It never ran on Android.

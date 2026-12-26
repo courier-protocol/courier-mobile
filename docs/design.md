@@ -5,7 +5,8 @@ exist (work package A, results in Section 9.1). The Swift package exists
 (package B, results in Section 9.2). The Kotlin code exists in `android/`
 (package C, results in Section 9.3). Where the code of a package showed that
 the design was wrong, this document has the corrected statement. A review
-found defects of the code that are not corrected. Section 9.6 lists them.
+found defects of the code. They are corrected. Section 9.6 lists the limits
+that stay.
 
 courier-mobile is a library. It turns a phone app into a Courier gateway.
 It is the shared core for iOS and Android. It is not an app and it has no
@@ -157,10 +158,16 @@ Both adapters have the same small surface. The names follow the language.
 | `setPosition(position)` | Position from the app, used only if the user allows location |
 | `deliverStored(within:)` | Sends stored messages now. For a background task of the app (Section 6.5) |
 | `erase()` | Deletes all stored messages and names |
+| `bluetoothPermission` (iOS) | The Bluetooth permission of the app, without a dialog and without a start of Bluetooth: not asked, refused, restricted, allowed |
 
 `configuration` holds the choices of the app developer: additional trust
 anchors and a table of fixed addresses for a private deployment or a test,
 and the switch `allowPrivateAddresses` (spec 6.1, step 2).
+
+On iOS the state file is not readable between a restart of the phone and the
+first unlock. `setLimits` and `erase` then wait. The adapter tries to read the
+file every 5 s, applies the waiting calls in their order after that, and never
+writes a file that it did not read. Until then `limits` shows the defaults.
 
 ## 2. Division of work
 
@@ -311,7 +318,8 @@ impl GatewayCore {
 
     pub fn limits(&self) -> Limits;
 
-    /// Status and counters for a user interface.
+    /// Status and counters for a user interface. After an internal error the state is `Fault`, and
+    /// the next call that returns a step has the actions that stop the work.
     pub fn status(&self, now: Timestamp) -> Status;
 
     /// Deletes stored messages, names and counters. The limits stay.
@@ -396,7 +404,8 @@ pub struct Limits {
     pub background: bool,
     /// The gateway may use a metered network. Default false.
     pub metered: bool,
-    /// Largest number of KiB per day on metered networks. Default 1024.
+    /// Largest number of KiB per day (UTC) on metered networks. Default 1024. An exchange starts
+    /// only if its largest possible answer fits into the rest of the day (Section 6.4).
     pub metered_kib_per_day: u32,
     /// The gateway works only while the phone charges. Default false.
     pub only_while_charging: bool,
@@ -466,7 +475,10 @@ pub enum Event {
     WritesDone { peer: String },
     Disconnected { peer: String },
     /// Result of `Action::Http`.
-    Http { id: u64, result: HttpResult },
+    /// `received_bytes`: all connections of the exchange, with TLS, also after a failure.
+    Http { id: u64, result: HttpResult, received_bytes: u64 },
+    /// The state file could not be written. After a failed `Action::Save` this is the next event.
+    SaveFailed,
     /// Position from the app, or `None` if no position is available.
     Position { position: Option<Position> },
 }
@@ -496,7 +508,14 @@ pub struct PhoneState {
 }
 
 #[derive(uniffi::Enum)]
-pub enum BluetoothState { Ready, Off, Denied, Unsupported }
+pub enum BluetoothState {
+    Ready,
+    Off,
+    Denied,
+    Unsupported,
+    /// Android: the app does not declare what a scan needs.
+    NotDeclared,
+}
 
 #[derive(uniffi::Enum)]
 pub enum NetworkState {
@@ -585,6 +604,8 @@ pub struct HttpRequest {
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
     pub max_response_bytes: u32,
+    /// The adapter ends the exchange before its connections received more bytes, with TLS.
+    pub max_received_bytes: u32,
     pub timeout_ms: u32,
 }
 
@@ -604,7 +625,8 @@ pub enum Http1Decoded {
 
 Timers: the core has one deadline. It is the earliest of
 `Gateway::next_deadline`, the end of a connection attempt, the end of an
-exchange without a result (60 s), the next save, the first expiry of a
+exchange without a result (60 s), the next save, the end of the time in
+which a device counts as in range, the first expiry of a
 stored message, 3 s and 2 s before the end of the run time, and 00:00 UTC
 if the data limit of the day is reached. The adapter holds one timer.
 
@@ -629,12 +651,14 @@ pub struct Status {
     /// `Limits::sessions_per_hour` is reached. The scan and the sightings continue.
     pub session_limit_reached: bool,
     pub open_sessions: u32,
+    /// Devices heard in the last 30 s, or connected. 0 while the gateway does not scan.
+    pub devices_in_range: u32,
     pub stored_uplinks: u32,
     pub stored_downlinks: u32,
     pub stored_bytes: u32,
     /// Server names with a valid consent check.
     pub servers: u32,
-    /// Estimate of the bytes on metered networks since 00:00 UTC.
+    /// Bytes on metered networks since 00:00 UTC, with the reservations of open exchanges.
     pub metered_bytes_today: u64,
     pub totals: Totals,
 }
@@ -655,9 +679,13 @@ pub enum PauseReason {
     BluetoothOff,
     BluetoothDenied,
     BluetoothUnsupported,
+    /// Android: the manifest of the app has neither `neverForLocation` nor `ACCESS_FINE_LOCATION`.
+    BluetoothNotDeclared,
     Battery,
     NotCharging,
     PowerSaver,
+    /// The state file could not be written. The gateway takes no messages from devices.
+    Storage,
     /// The app is in the background, and the limits or the discovery format do not allow it.
     Background,
 }
@@ -680,8 +708,15 @@ pub struct Totals {
 ```
 
 If several reasons to pause exist, `pause` has the first one in this order:
-Bluetooth, not charging, battery, power saving mode, background. A full `sessions_per_hour` is no reason to pause: the gateway
-still scans, records sightings and talks to servers.
+Bluetooth, not charging, battery, power saving mode, storage, background. A
+full `sessions_per_hour` is no reason to pause: the gateway still scans,
+records sightings and talks to servers.
+
+`devices_in_range` counts different EIDs, so a device that changes only its
+address counts once. A device that changes the EID and the address at the same
+time counts twice for up to 30 s. The specification permits an advertising
+interval of up to 10.24 s, so a device has at least two events in this time.
+The table of peers has 512 entries, which is also the largest count.
 
 The status contains no EID, no hint, no server name and no peer
 identifier. An app cannot use it to track devices.
@@ -711,9 +746,10 @@ saves the new limits without messages, so the user can switch the gateway
 off, and `erase` returns `Save` with an empty state. All profiles of the
 workspace keep `panic = "unwind"`.
 
-Known defect: step 2 does not occur when the panic is in `status`. `status`
-returns no actions, and the core drops the stop actions. The adapter then
-continues to scan and keeps open connections (Section 9.6).
+`status` returns no actions. After a panic there the core keeps the step of
+point 2 and gives it to the adapter with the next call that returns a step.
+Both adapters send `Tick` when they see the state `Fault`, so this call occurs
+at once.
 
 ### 3.9. Persistence
 
@@ -744,6 +780,11 @@ The core returns `Action::Save`:
 same step then means that the file has the message. The adapter executes
 the actions in order and writes the file before it goes on.
 
+If the write fails, the adapter executes no `Write` of this step and sends
+`Event::SaveFailed` as its next event. The core then ends the sessions, stops
+the scan and reports `PauseReason::Storage`. It returns the next `Save` after
+10 s, and again every 10 s. A `Save` without a following `SaveFailed` ends the
+pause. Requests to servers continue.
 Without a budget an ACK can be up to 10 s older than the file. If the
 process ends in this time, the uplink is lost for the gateway. The device
 offers it again (spec 4.5). The test of a stop at every point shows this.
@@ -767,26 +808,32 @@ has:
   name. A check that runs counts as one that can fail. Both are stricter
   than the specification,
 - names with a failed check: 300 s, doubled for each further failure, up to
-  24 h (spec 6.1).
+  24 h (spec 6.1),
+- the wait before the next sync, per server name (spec 6.4): the time that the
+  server asked for with `Retry-After`, at most 24 h, and the backoff after
+  failures, 60 s doubled up to 1 h.
 
-Its tables have at most 1024 EIDs and 512 names. For a held EID the core
+Its tables have at most 1024 EIDs, 512 names with a failed check and 512 names
+that wait. If the last table is full, the wait that ends first goes. For a held EID the core
 reports the advertisement to the state machine as not connectable. The
 sighting is still recorded.
 
-Four gaps stay. The core knows only the EID of the advertisement, not the
-other EIDs that a device gave in `info`. After a relaunch the phone can
-therefore connect to the same device within 60 s if it advertises another
-of its EIDs. The limit of 10 unknown hints per hour (spec 4.6) starts again
-at a relaunch. `sessions_per_hour` and the limit for consent checks bound
-both.
+The core refuses a sync before the end of its wait and sends nothing. The rules
+for the wait are the ones of the state machine. A new network ends the wait
+after a failure and not the wait that a server asked for. The first state of
+the phone after a start is not a new network. A failed sync leads to a `Save`
+in the same step.
 
-The guard does not keep the pacing of sync requests. After a relaunch the
-core has lost the delay that a server asked for with `Retry-After`
-(spec 6.4) and the backoff after failed syncs. It has also lost the time of
-the last sync of sightings. A new process sends one sync at once to every
-server with stored uplinks. No limit of the guard bounds these two gaps. In
-a simulation with a relaunch every 30 s, a server that answered 503 with
-`Retry-After: 3600` got 60 sync requests in 30 min, not 1 (Section 9.6).
+These gaps stay:
+
+- The core knows only the EID of the advertisement, not the other EIDs that a
+  device gave in `info`. After a relaunch the phone can therefore connect to
+  the same device within 60 s if it advertises another of its EIDs.
+  `sessions_per_hour` bounds this.
+- The limit of 10 unknown hints per hour (spec 4.6) starts again at a
+  relaunch. `sessions_per_hour` and the limit for consent checks bound this.
+- The time of the last sync of sightings is lost. Sightings are not in the
+  saved state, so a new process sends one only for a device that it heard.
 
 ### 3.10. Rules for the adapter
 
@@ -802,7 +849,12 @@ a simulation with a relaunch every 30 s, a server that answered 503 with
    Add no header to the request of the core.
 7. After a wake-up send `Phone` with the new run time before any other
    event.
-8. Write nothing about peers, EIDs or server names to the log of the system
+8. After a failed `Save` execute no `Write` of the same step, and send
+   `SaveFailed` before any other event.
+9. Count the bytes of an exchange below TLS, and end it at
+   `max_received_bytes`.
+10. If `status` reports `Fault`, send `Tick` once.
+11. Write nothing about peers, EIDs or server names to the log of the system
    in a release build.
 
 ### 3.11. Dependencies of the core
@@ -847,7 +899,7 @@ Candidates for later, each small:
 | Change | Reason |
 |--------|--------|
 | An event for a discovery without payload | R-16 proposes that a gateway reads the entries from `info` when the advertisement has no payload. This needs a decision in the specification first |
-| Hold-downs, hourly limits and failed names in `Snapshot` | Removes the guard of Section 3.9 and its two gaps |
+| Hold-downs, hourly limits, failed names and the waits before a sync in `Snapshot` | Removes the guard of Section 3.9 and its gaps |
 | The HTTP mapping of `courier-net` as a function without `reqwest` | The core repeats about 60 lines: paths, status codes, size limits |
 
 ## 4. Foreground, background, relaunch, short run time
@@ -898,7 +950,7 @@ scan plan and the run time.
 | Background, allowed, format has no background plan | None. `PauseReason::Background` | None | Stored uplinks only |
 
 A pause for battery, charging or power saving also stops the requests to
-servers. A pause for Bluetooth or for the background does not.
+servers. A pause for Bluetooth, storage or the background does not.
 
 With `DiscoveryFormat::ProfileL` on iOS the last row applies. On Android
 the format has a background plan (a filter on service data), and the app
@@ -910,7 +962,11 @@ not tested.
 `PhoneState::run_time_left_ms` gives the budget. The adapter sets it when
 the system wakes the app in the background, and updates it when the system
 tells a new value. The iOS adapter starts a background task of the system
-at each wake-up and ends it when `Step::idle` is true.
+at each wake-up and ends it when `Step::idle` is true. If the app cancels
+`deliverStored`, the budget is the rest of the longest other delivery, or 0.
+On iOS the core has saved and ended its work before `deliverStored` returns.
+On Android the adapter reports a run time that is not known, and the status
+is then the one of the background.
 
 The core computes `suspend_at = now + run_time_left_ms`. Order of work:
 
@@ -1054,8 +1110,8 @@ reports a new event is not verified.
 A TLS session ticket lets a server recognize a client across networks. It
 is an identifier of the gateway. The transports do not resume TLS sessions
 across a change of the network. On iOS the transport switches session
-tickets and resumption off. On Android the adapter drops the connection
-pool and the session cache of the client when the network changes. The API
+tickets and resumption off. On Android the adapter drops the session cache of
+the client when the network changes. The API
 calls for both are not verified.
 
 The own prefixes come from the interfaces of the phone: `getifaddrs` on
@@ -1077,9 +1133,21 @@ Android uses OkHttp. Its `Dns` hook returns only the addresses that passed
 `allowed_addresses`, and OkHttp connects to these addresses without a
 second resolution. The client has `followRedirects(false)`,
 `followSslRedirects(false)`, no cookie jar, no cache, no proxy, and a
-connection specification with TLS 1.3 only. OkHttp gives HTTP/2 and the
-reuse of connections. `HttpURLConnection` and `HttpEngine` have no hook
-for the resolution.
+connection specification with TLS 1.3 only. It uses HTTP/1.1 and one
+connection for each exchange, so the bytes of a connection belong to one
+exchange. `HttpURLConnection` and `HttpEngine` have no hook for the
+resolution.
+
+Both transports count the received bytes below TLS (Section 6.4). OkHttp hides
+interim responses, chunk sizes and the records of TLS. A socket that counts in
+`getInputStream` is not sufficient on Android, because its TLS code can read
+from the file descriptor [N]. The adapter therefore gives OkHttp a socket that
+is connected to a relay on the loopback interface. The relay copies the
+encrypted bytes, counts them and closes at the limit. It costs two threads for
+each exchange. Another app can connect to the port of the relay before OkHttp
+does. The relay accepts only the port of its own socket.
+
+On iOS an own framer (`NWProtocolFramer`) below TLS counts the bytes.
 
 iOS uses `NWConnection` of Network.framework and not `URLSession`. The
 reasons:
@@ -1158,31 +1226,55 @@ On a metered network the core does this:
 
 - With `Limits.metered` false it tells the state machine that the gateway
   is offline. The gateway still takes messages and keeps them.
-- With `Limits.metered` true it counts the bytes of each exchange: request
-  and response as HTTP/1.1 bytes, plus 6 KiB for each new connection. At
-  `metered_kib_per_day` it tells the state machine that the gateway is
-  offline until 00:00 UTC.
-- It lowers `max_response_bytes` to the rest of the day, but not below
-  32 KiB. Requests that run at the same time and this lower bound can
-  exceed the limit.
+- With `Limits.metered` true it counts the bytes of each exchange and
+  compares the count with `metered_kib_per_day`.
 
-The counter is an estimate. The core does not see the bytes of TLS, DNS
-and TCP. A sync with one uplink is about 1.5 KiB of HTTP data plus the
-connection.
+The count must hold against a server that wants to use up the mobile data of
+the phone. The rules:
 
-Known defect: the counter does not bound what a server makes the phone
-receive (Section 9.6). The core counts the decoded body of a response plus
-200 bytes. It does not count the bytes that the transport received:
+1. When an exchange starts, the core reserves its largest possible size: the
+   request, 3 KiB for DNS, TLS and TCP in the direction of the server, and
+   `max_received_bytes`.
+2. An exchange that does not fit into the rest of the day does not start. If
+   less than 70 KiB are left, the core tells the state machine that the
+   gateway is offline until 00:00 UTC. A limit below 70 KiB therefore permits
+   no exchange.
+3. The adapter counts what the connections received, with TLS and all failed
+   attempts, and ends the exchange at `max_received_bytes`.
+4. After a response, `NoConnection` or `Offline` the core gives the unused
+   part back, by the count of the adapter. A result `Failed` counts
+   completely, at least with the reserved size. An exchange without a result
+   also counts completely.
+5. The saved state has the reservation before the request goes out. The end
+   of the process does not give it back.
 
-- A result `Failed` counts 0 bytes of the response. The adapters report
-  `Failed` for a body above the limit after they read up to
-  `max_response_bytes`.
-- The decoder accepts up to 64 KiB plus two times `max_response_bytes` for
-  one response. Chunk extensions can fill this size around a small body.
+`NoConnection` counts by the bytes and not completely. No request went out, and
+the count is exact. Otherwise a device with server names that do not resolve
+could use up the day without traffic.
 
-In a simulation of 15 h on a metered network with the default limit of
-1024 KiB, four servers that sent bodies above the limit could send 20 MiB.
-The counter showed 0.5 MiB and the gateway continued to forward.
+| Value | Size | Reason |
+|-------|------|--------|
+| Body of a consent response | 4 KiB | As on other networks |
+| Body of a sync response, metered | 64 KiB, or 32 KiB if 64 KiB do not fit | A failed exchange counts completely, so the limit of 256 KiB of other networks would use the day after four failures. A response with the default downlink budget of 16 KiB has at most 29 KiB |
+| Head or trailers of a response | 8 KiB | Usual servers send less than 1 KiB |
+| All bytes around the body | 16 KiB | Heads, interim responses, chunk sizes. 256 KiB in chunks of 512 bytes have 4 KiB of chunk sizes. The decoder refused at 64 KiB plus the double body before |
+| TLS handshake and tickets | 16 KiB | Usual certificate chains have 2 to 6 KiB |
+| TLS records | 1/16 of the content | 22 bytes for each record of 352 bytes or more |
+
+`max_received_bytes` is the sum of the last three rows and the body. A server
+outside of these sizes does not work with this gateway on any network.
+
+The counter does not have the headers of TCP and IP, repeated packets, and
+bytes that arrived in the buffer of the system and that the transport did not
+read. The bytes that the phone sends for DNS, TLS and TCP are an estimate. The
+count of the operator was not compared.
+
+Tests: four servers in the simulation send for 15 h as many bytes as the
+transport lets through, with four kinds of results. The sum stays below the
+limit of the day. Before the correction they sent 16 MB at a limit of
+1 MiB. In both transports a TLS server with records of one
+byte, with interim responses without an end, and with a handshake that is too
+large ends at `max_received_bytes`.
 
 ### 6.5. Offline carry
 
@@ -1270,10 +1362,11 @@ The state file is input like any other. The core parses it with limits and
 
 | Attack | Limit |
 |--------|-------|
-| Large responses | 4096 bytes for consent, 256 KiB for sync, for each response. On a metered network the counter of the day does not bound them (known defect, Section 6.4) |
+| Large responses | 4096 bytes for consent, 256 KiB for sync, for each response. On a metered network 64 KiB, and the limit of the day (Section 6.4) |
+| Bytes around the response: TLS padding, interim responses, chunk sizes, certificates | `max_received_bytes`, counted below TLS (Section 6.4) |
 | Many downlinks to store | The cache shares. A server reaches only its own share |
 | Slow responses | Time limit of 30 s, less with a budget |
-| Many requests through 429 or 503 | The gateway waits for the time in `Retry-After`. The wait is lost at a relaunch (Section 3.9) |
+| Many requests through 429 or 503 | The gateway waits for the time in `Retry-After`, also after a relaunch (Section 3.9) |
 | Redirect to another host | Not followed |
 | Point its name at an address in the network of the phone | Address filter |
 | Recognize the phone | No cookie, no identifier, no TLS session ticket across networks. The IP address stays |
@@ -1326,7 +1419,8 @@ builds a simulated device and a simulated server from the Courier crates:
   can end the process before each call of the core and before each action.
 - `TlsServer`: the HTTPS front end of `courier-net` on the loopback
   interface with a certificate of a test CA (`rcgen`). Its modes: a normal
-  server, a redirect, a body above the limit, TLS 1.2 only.
+  server, a redirect, a body above the limit, TLS 1.2 only, records of one
+  byte, interim responses without an end, a handshake that is too large.
 
 The test kit exports the first two and the last one through UniFFI as
 well, so the Swift tests use the same device and server.
@@ -1350,20 +1444,23 @@ requires this for every workspace that builds this crate.
 |------|------|
 | End to end | A device with an uplink is discovered. The server verifies the uplink. The device verifies the response in the same session |
 | Off by default | A new core returns no action for any event. A damaged state gives the default limits |
-| Limits | Each `PauseReason` stops the scan and gives the right status. Metered off: the uplink is stored and sent on an unmetered network. The data counter stops requests at the limit and starts again on the next day |
+| Limits | Each `PauseReason` stops the scan and gives the right status. Metered off: the uplink is stored and sent on an unmetered network. The data counter stops requests at the limit and starts again on the next day. Exchanges at the same time reserve their bytes |
 | Location | No position in any sync request with `Off`. Rounded values with `Coarse` |
 | Sessions per hour | No `Connect` above the limit, also after a relaunch. The scan continues |
 | Stop at every point | The process ends before each call of the core and before each action of two exchanges, in the foreground and with a budget. The server gets each uplink once, the device gets its response, the limits stay |
 | Budget | With 5 s left there is no `Connect`. With a budget the `Save` is in the step of the ACK. At the end of the budget the core returns `Save` and `Disconnect` for every open session |
 | Relaunch | Save, new core, restore: the stored uplink reaches the server. A device with a hold-down gets no `Connect` for the rest of the 60 s. A wall clock that moved back drops the messages and keeps the limits |
+| Waits | A server that answers 503 with `Retry-After: 3600`, and a server that fails, with a relaunch every 30 s: the requests keep the distance. A new network ends only the wait after a failure |
+| Failed save | No ACK, no session and no scan while the file is not writable. One attempt every 10 s. Stored messages still go out |
+| Devices in range | The count with address changes, after the end of the advertisements, and with the gateway off |
 | Handles | 600 peers: the table stays at 512 and a connected peer keeps its mapping. Events for an unknown peer have no effect |
 | Discovery | `ProfileL`: plan per platform and app state, a foreign discovery, a payload with a wrong length. Another format in place of `ProfileL` works without a change of the interface |
 | HTTP mapping | Each row of the tables in Section 6.3. Bodies above the limit |
 | HTTP/1.1 | Content-Length, chunked, end at close, a body above the limit, a status line that is malformed, partial input at every byte position |
 | Address filter | `allowed_addresses` with private, loopback, own prefix and NAT64 addresses, and with text that is no address |
-| Panic | A test hook makes the core panic. The call returns, the status is `Fault`, the scan stops |
+| Panic | A test hook makes the core panic. The call returns, the status is `Fault`, the scan stops. After a panic in `status` the next step has the actions that stop the work |
 | Hostile device | Sessions with 8 new names each: at most 30 consent checks per hour and 10 failed ones, with and without relaunches. Uplinks for 400 names: the cache shares hold and the file stays small. Random frames in a session. An attempt without a result ends after 10 s |
-| Hostile server | Consent for another name, damaged CBOR, a wrong content type, redirect, body above the limit: no device data goes out. 100 downlinks per response: the server stays in its share. A late or repeated result has no effect |
+| Hostile server | Consent for another name, damaged CBOR, a wrong content type, redirect, body above the limit: no device data goes out. The largest answers on a metered network stay below the limit of the day. 100 downlinks per response: the server stays in its share. A late or repeated result has no effect |
 | HTTPS | A client with the codec of the core against `TlsServer`: a complete exchange, redirect, large body, TLS 1.2 only, wrong name |
 | Random input | Random events and random bytes for the saved state and for `http1_decode`. No panic, the invariants hold |
 | Border | `scripts/generate-bindings.sh` generates the bindings and compares the interface with `core/interface.txt`. `scripts/check-swift.sh` and `scripts/check-kotlin.sh` run a program in each language: device, core, server and back, then a relaunch from the file and from a damaged file |
@@ -1383,9 +1480,13 @@ it with fakes.
 | Restart: a new `CourierGateway` on the same directory sends the stored uplink | `SimDevice` | `SimServer` | Both |
 | `Radio`: order of events, waiting writes, Bluetooth off, late events, the dictionary of an advertisement | fake | none | Both |
 | Mobile data off, run time in the background, `deliverStored`, `erase`, an attempt without a result | `SimDevice` | `SimServer` | Both |
-| A state file that is not readable yet stays as it is, and the gateway reads it later | `SimDevice` | none | Both |
+| A state file that is not readable yet stays as it is, and the gateway reads it later. `setLimits` and `erase` before that apply after it | `SimDevice` | none | Both |
+| A cancelled `deliverStored`: the core saved and forwards nothing more. Another delivery continues | `SimDevice` | without a result | Both |
+| A write of the state file that fails: no frame to the device, and the pause `storage` | `SimDevice` | `SimServer` | Both |
+| An internal error in `status`: the adapter gets the stop actions | none | none | Both |
+| The values of the Bluetooth permission, and the privacy manifest in the bundle | none | none | Both |
 | The state file has the backup flag. The simulator reports no protection class, so the class is not verified | none | none | Both |
-| `NWConnection` transport against `TlsServer`: success, wrong name, unknown CA, TLS 1.2 only, redirect, body above the limit, address that the filter refuses | none | real | macOS host, iOS simulator |
+| `NWConnection` transport against `TlsServer`: success, wrong name, unknown CA, TLS 1.2 only, redirect, body above the limit, bytes below TLS, address that the filter refuses | none | real | macOS host, iOS simulator |
 | Calls into the core come from one queue | `SimDevice` | `SimServer` | Both. A debug check in the adapter fails the test |
 
 `scripts/test-apple.sh` runs all of them. The tests never create a
@@ -1404,9 +1505,10 @@ Gradle 9.1 or later.
 
 | Test | It uses | Runs on |
 |------|---------|---------|
-| `GatewayTest`: end to end, also over HTTPS, restart with a stored uplink, a damaged file, `deliverStored` | `SimDevice`, `SimServer`, `TlsServer` | JVM |
-| `TransportTest`: OkHttp against `TlsServer`: TLS 1.3 only, wrong name, unknown CA, address filter, redirect, body above the limit, no extra headers | real transport | JVM |
+| `GatewayTest`: end to end, also over HTTPS, restart with a stored uplink, a damaged file, `deliverStored`, a write of the file that fails, an internal error in `status` | `SimDevice`, `SimServer`, `TlsServer` | JVM |
+| `TransportTest`: OkHttp against `TlsServer`: TLS 1.3 only, wrong name, unknown CA, address filter, redirect, body above the limit, bytes below TLS, no extra headers | real transport | JVM |
 | `LinksTest`, `ScanScheduleTest`, `PhoneRulesTest`: order of the GATT steps and writes, limits for scan starts, network state, foreground state, state file | fakes | JVM |
+| `BluetoothStateTest`: declared and granted permissions per version of Android | none | JVM |
 | Type check of the Android classes and of a sample app (`stubcheck`) | the jar `org.robolectric:android-all`, which is not the SDK | Compiler only |
 
 The classes that use `BluetoothLeScanner`, `BluetoothGatt` and the sensors
@@ -1470,8 +1572,8 @@ Results on 2026-12-26 (macOS, rustc 1.100.1, Xcode 27.2):
 2. `scripts/check-kotlin.sh` passes on a Java virtual machine with JDK 21,
    Kotlin 2.3.20 and JNA 5.17.0.
 3. `handle` with `Discovered`, release build on the host, two runs with
-   other builds at the same time: 465 000 and 661 000 calls per second with
-   20 devices, 72 000 and 78 000 per second when each call has a new EID.
+   other builds at the same time: 335 000 and 498 000 calls per second with
+   20 devices, 63 000 and 64 000 per second when each call has a new EID.
    Command: `cargo test --release -- --ignored --nocapture`.
 4. The static library has 21 MB per target. This is an archive with all
    dependencies. The size in an app was not measured.
@@ -1507,14 +1609,14 @@ Acceptance criteria:
 
 Results on 2026-12-26 (Xcode 27.2, Swift 6.4.2, simulator with iOS 27.0):
 
-1. `scripts/test-apple.sh` passes: 24 tests on macOS and the same 24 in the
+1. `scripts/test-apple.sh` passes: 32 tests on macOS and the same 32 in the
    simulator, the build for iPhone without signing, and the lint. Swift 6
    mode, warnings are errors.
 2. The XCFramework has the slices `ios-arm64`, `ios-arm64-simulator` and
    `macos-arm64`. Computers with an Intel processor are not supported.
 3. `apple/Example` is an app with one switch. It uses the package as an app
    does. It starts in the simulator with the gateway off. The executable has
-   1.3 MB with the core (release build, arm64).
+   1.4 MB with the core (release build, arm64).
 4. The tests link the library of the test kit. The variable
    `COURIER_MOBILE_TESTING=1` selects it in `Package.swift`.
 
@@ -1522,9 +1624,13 @@ Not run: `SystemCentral.swift` (CoreBluetooth), the end of the run time that
 iOS gives, state restoration, the transport on the Internet or on a mobile
 network, and every version of iOS other than 27.0.
 
-Known defect: `resume()` and `erase()` keep a state file that is not
-readable. `setLimits` does not. It continues with an empty state and writes
-the file (Section 9.6).
+The package has a privacy manifest (`PrivacyInfo.xcprivacy`): no tracking, no
+collected data, and the file timestamp API with the reason C617.1. The linked
+example app has `fstat`, which is on the list of Apple. The other functions of
+this list that were searched in it (`stat`, `lstat`, `getattrlist`, `statfs`,
+`mach_absolute_time`, `NSUserDefaults`) are not in it. The manifest declares no
+position, because the app gives it. The privacy report of Xcode and the
+upload to the store were not tried.
 
 Use: run `scripts/build-apple.sh`, then add the directory of the repository
 as a local package. The generated Swift file and the library are not in Git,
@@ -1552,7 +1658,7 @@ compiles, the JVM tests pass, and the core builds for `arm64-v8a` and
 
 Results on 2026-12-26 (JDK 21, Gradle 9.1.0, no Android SDK):
 
-1. `scripts/check-android.sh` passes: 31 tests of the module `adapter` on a
+1. `scripts/check-android.sh` passes: 37 tests of the module `adapter` on a
    Java virtual machine, and the type check of the module `courier-mobile`
    and of a sample app against `org.robolectric:android-all`.
 2. The code has two modules, not one (Section 2.3). The logic is in
@@ -1567,11 +1673,12 @@ the manifest, the R8 rules), lint, `scripts/build-android.sh` and with it
 the core for Android targets, and every class that uses Android. Nothing
 ran on a phone or an emulator.
 
-Open: on Android 12 and later an app must declare `BLUETOOTH_SCAN` with
-`neverForLocation`, or declare and request `ACCESS_FINE_LOCATION`. The
-library covers neither and does not report a missing declaration. By the
-documentation of Android the status is then `Running` and no scan result
-arrives. This was not reproduced.
+On Android 12 and later an app must declare `BLUETOOTH_SCAN` with
+`neverForLocation`, or declare and request `ACCESS_FINE_LOCATION`. The library
+reads the merged manifest and reports `BluetoothNotDeclared` if both are
+missing. Android 10 and 11 need the location permission in every case. The
+rule has tests. The code that reads the manifest passed the type check and
+never ran.
 
 ### 9.4. Left out of version 1
 
@@ -1634,24 +1741,25 @@ Both:
 15. Resolution and address filter on a mobile network with IPv6 only.
 16. The whole path with a real device and a real server.
 
-### 9.6. Known defects of the code
+### 9.6. Limits of the present code
 
-A review on 2026-12-26 found these defects. The code is not corrected. The
-proofs were tests in a copy of the repository. They are not in Git.
+A review on 2026-12-26 found defects in the data counter, the pacing of syncs,
+the status call, `setLimits` and `deliverStored` on iOS, the ACK after a failed
+write, and the scan permission on Android. They are corrected, each with a
+test that failed before or fails without the correction. Sections 3.8, 3.9,
+4.3, 6.4 and 9.3 describe the present behaviour.
 
-| No. | Where | Defect | Correction |
-|-----|-------|--------|------------|
-| 1 | `core/src/inner.rs` (`on_http`, `start_exchange`), `core/src/http.rs` (`response_bytes`, the size check of a response) | The data counter for metered networks counts the decoded body and not the received bytes. A result `Failed` counts 0. A server can make the phone receive many times `metered_kib_per_day` (Section 6.4) | Reserve `max_response_bytes` when a metered exchange starts. Give back the unused part only for a response, by the received size. Lower the size limit of the decoder |
-| 2 | `core/src/guard.rs`, `core/src/inner.rs` | The pacing of sync requests does not survive a relaunch: `Retry-After`, the backoff after failures, the interval of sightings (Section 3.9) | Keep per server name the time until which syncs wait. Refuse a sync before that time with `Overloaded` |
-| 3 | `core/src/lib.rs`, `GatewayCore::status` | After a panic in `status` the core drops the stop actions. The scan and open connections continue (Section 3.8) | Keep the stop step and return it from the next call that returns a step |
-| 4 | `apple/Sources/CourierMobile/CourierGateway.swift`, `setLimits` | With a state file that is not readable, `setLimits` continues with an empty state and writes the file. Stored messages and the choice of the user are lost (Section 9.2) | Keep the change and apply it after the file was read |
+These limits stay:
 
-Seen in the code and not proven by a test:
-
-- On iOS a cancelled `deliverStored` does not tell the core that its run
-  time ended. The Kotlin adapter does this.
-- Both adapters send the ACK to the device also when the write of the state
-  file failed.
+- The gaps of the guard (Section 3.9).
+- The data counter does not have the bytes named at the end of Section 6.4.
+- The relay of the Android transport ran on a Java virtual machine only.
+- `Totals::downlinks_received` counts what a server sent, not what a device
+  received.
+- One permission covers mobile data and Low Data Mode.
+- iOS: the status is `BluetoothOff` from the start until the system tells the
+  state of Bluetooth.
+- Without a budget an ACK can be up to 10 s older than the file (Section 3.9).
 
 ## 10. Sources
 

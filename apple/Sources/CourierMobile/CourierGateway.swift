@@ -297,7 +297,7 @@ public final class CourierGateway: @unchecked Sendable {
         isWorking = false
         // Before the first report of the sensors the core does not know the network.
         if isIdle, readings != nil {
-            deliveries.keys.forEach { endDelivery($0) }
+            for id in Array(deliveries.keys) { endDelivery(id) }
             endRunTime()
         }
     }

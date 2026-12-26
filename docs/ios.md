@@ -25,13 +25,21 @@ supports iOS 16 and later.
 | `NSBluetoothAlwaysUsageDescription` | Always. [privacy.md](privacy.md) has a text |
 | `UIBackgroundModes` with `bluetooth-central` | Not needed in this version. The gateway does not scan in the background |
 
-The package ships no privacy manifest (`PrivacyInfo.xcprivacy`). Whether an
-app needs entries for this library was not checked.
+The package has a privacy manifest (`PrivacyInfo.xcprivacy`). It declares the
+file timestamp API with the reason C617.1, no tracking and no collected data.
+Xcode copies it into the app with the resource bundle
+`courier-mobile_CourierMobile.bundle`. The manifest does not declare the
+position. An app that gives positions to the library declares this data type
+itself. Upload to the store was not tried.
 
 ## Create the gateway
 
 Create one `CourierGateway` at app start and call `resume()`. The smallest app
 is in [README.md](../README.md), a complete one in `apple/Example`.
+
+`CourierGateway.bluetoothPermission` tells the state of the permission without
+a dialog and without a gateway: `notAsked`, `refused`, `restricted` or
+`allowed`.
 
 iOS shows the Bluetooth permission dialog when the limit `enabled` becomes true
 for the first time. Show your consent text before you set it.
@@ -52,10 +60,14 @@ gateway.setLimits {
 The library stores the limits. Read the values that apply with
 `gateway.limits`, because the library corrects values outside the range.
 
-Known defect: do not call `setLimits` before the first unlock of the phone
-after a restart. The state file is not readable then, and `setLimits`
-replaces it. The stored messages and the stored limits are lost. `resume()`
-waits in this case. The README lists the other known defects.
+After a restart of the phone the state file is not readable until the first
+unlock. `setLimits` and `erase` then wait, and the gateway applies them after
+it read the file. It tries this every 5 s. Until then `gateway.limits` shows
+the defaults. The function that you give to `setLimits` can therefore run later
+and on another thread.
+
+`meteredKibPerDay` below 70 permits no request. The gateway starts a request
+only if the largest possible answer fits into the rest of the day.
 
 ## Status
 
@@ -67,7 +79,8 @@ for await status in gateway.statusUpdates {
 
 `status.state` is `off`, `running`, `paused` or `fault`. In the state `paused`,
 `status.pause` gives the reason. `apple/Example` shows one user text for each
-reason. After `fault`, the gateway works again at the next start of the app.
+reason. `status.devicesInRange` is the number of Courier devices that the phone
+heard in the last 30 s. It is 0 while the gateway does not scan. After `fault`, the gateway works again at the next start of the app.
 
 ## Position
 
@@ -109,6 +122,9 @@ func handle(_ task: BGAppRefreshTask, _ gateway: CourierGateway) {
     task.expirationHandler = { work.cancel() }
 }
 ```
+
+If the task is cancelled, the gateway saves its state and starts nothing more
+before `deliverStored` returns.
 
 This handler passed a type check for the simulator. It did not run.
 

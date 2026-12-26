@@ -14,9 +14,9 @@ The first run downloads the dependencies, with a framework jar of about
 
 | Part | It proves | It does not prove |
 |------|-----------|-------------------|
-| `:adapter:test`, `GatewayTest` | A message goes from the simulated device through `CourierGateway`, the core and the server of the test kit and back, also over HTTPS. A new process sends a stored uplink. A damaged file switches the gateway off. `deliverStored` works with a simulated clock jump | Anything about Bluetooth or Android |
-| `:adapter:test`, `TransportTest` | TLS 1.3 only, check of name and certificate authority, address filter, no redirect, size limit, no extra headers, on the JVM | The TLS stack and the trust store of Android |
-| `:adapter:test`, `LinksTest`, `ScanScheduleTest`, `PhoneRulesTest` | The order of the GATT steps and the writes, the limits for scan starts, the network state, the foreground state, the state file | That Android behaves as these classes assume |
+| `:adapter:test`, `GatewayTest` | A message goes from the simulated device through `CourierGateway`, the core and the server of the test kit and back, also over HTTPS. A new process sends a stored uplink. A damaged file switches the gateway off. `deliverStored` works with a simulated clock jump. No ACK after a failed write of the file | Anything about Bluetooth or Android |
+| `:adapter:test`, `TransportTest` | TLS 1.3 only, check of name and certificate authority, address filter, no redirect, size limit, limit of the received bytes below TLS, no extra headers, on the JVM | The TLS stack and the trust store of Android |
+| `:adapter:test`, `LinksTest`, `ScanScheduleTest`, `PhoneRulesTest`, `BluetoothStateTest` | The order of the GATT steps and the writes, the limits for scan starts, the network state, the foreground state, the state file | That Android behaves as these classes assume |
 | `:stubcheck:compileKotlin` | The Android classes and the sample app compile without warnings against `android-all` | The build with the SDK, lint, the behaviour |
 
 ## On a computer with an Android SDK and NDK
@@ -57,6 +57,7 @@ Nothing below was done.
 | Step | It proves |
 |------|-----------|
 | Enable the gateway near a device with a stored message | Scan filter, GATT steps, MTU, notifications, writes and the whole path |
+| An app without `neverForLocation` and without the location permission | The status `BluetoothNotDeclared` |
 | Remove a permission, switch Bluetooth off and on | The status follows, and the gateway starts again |
 | Change between Wi-Fi and mobile data | The network state, and new connections after the change |
 | Rotate the screen, then leave the app | The foreground state |
