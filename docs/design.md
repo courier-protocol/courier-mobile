@@ -652,11 +652,14 @@ stored message or of the name of a server, 3 s and 2 s before the end of the
 run time, the end of the wait for a position, and 00:00 UTC if the data limit
 of the day is reached. The adapter holds one timer.
 
-`RequestPosition`: after each event the core asks `Gateway::wants_position`.
-The answer is true if a device in range named a server in a session, the
-precision of this server is not "none", and this server got no location for the
-EID of the device yet. The core then asks the app for one position, at most
-once in 60 s. A stream of positions does not exist. `Step::idle` is false until
+`RequestPosition`: after each event the core asks
+`Gateway::take_position_request`. The answer is true if a device named a server
+in a session in the last 30 s, the precision of this server is not "none", and
+this server got no location for the EID of the device yet. The answer is true
+once per session. The core then asks the app for one position, at most once in
+60 s. If the device stays in range, no further request follows, also while the
+phone is offline. The state machine keeps the position of the pickup together
+with the time of the reception, and the sighting has this time. A stream of positions does not exist. `Step::idle` is false until
 the answer, so that a background task of the system stays open. After 15 s, or
 3 s before the end of the run time, the core stops waiting. A position that
 comes later is still used if it is not older than 30 s. The sighting with the
@@ -958,8 +961,8 @@ Facts from a test build on 2026-12-25 (macOS, rustc 1.100.1):
 
 ### 3.12. Changes in the Courier repository
 
-The precision per server, the age of a position and `wants_position` are in
-`courier-gateway` (spec 6.2, 6.3). Nothing else needs a change there.
+The precision per server, the age of a position and the request for one
+are in `courier-gateway` (spec 6.2, 6.3). Nothing else needs a change there.
 
 Candidates for later, each small:
 
@@ -1431,7 +1434,7 @@ The state file is input like any other. The core parses it with limits and
 | Cause many connections to drain the battery | `sessions_per_hour`, hold-down of 60 s, at most 4 connections at a time |
 | Hold a connection open | The state machine ends a session after 30 s. The core ends an attempt after 10 s |
 | Send frames that are malformed | Parsed in `courier-gateway`, which has tests with random input. A panic ends in `RunState::Fault`, not in a crash of the app |
-| Offer messages often to learn the way of the phone | One position request in 60 s, at most 60 per hour while location is on, and `sessions_per_hour`. Every server other than the chosen ones gets rounded values |
+| Offer messages often to learn the way of the phone | One position request in 60 s, one per session, and `sessions_per_hour`. Every server other than the chosen ones gets rounded values |
 | Advertise at a high rate | The table of heard EIDs has 4096 entries. Each discovery is one call into the core. Section 9.1 has the measured cost of this path |
 | Use the phone to send traffic to a host | The consent check and the address filter (spec 6.1, Section 6.1) |
 
@@ -1525,7 +1528,7 @@ requires this for every workspace that builds this crate.
 | End to end | A device with an uplink is discovered. The server verifies the uplink. The device verifies the response in the same session |
 | Off by default | A new core returns no action for any event. A damaged state gives the default limits |
 | Limits | Each `PauseReason` stops the scan and gives the right status. Metered off: the uplink is stored and sent on an unmetered network. The data counter stops requests at the limit and starts again on the next day. Exchanges at the same time reserve their bytes |
-| Location | `testkit/tests/location.rs`: no position and no request for one with `Off`. Rounded values with `Coarse`. With `Exact` a chosen server gets exact values and another server gets rounded ones in the same run. One request for a position per pickup, at most one in 60 s. `idle` waits for the answer, at most 15 s. A position older than 30 s is dropped. No position in any `Save`. `carried_servers` has only servers that answered an uplink, for 7 days. At most 8 valid names in `exact_servers` |
+| Location | `testkit/tests/location.rs`: no position and no request for one with `Off`. Rounded values with `Coarse`. With `Exact` a chosen server gets exact values and another server gets rounded ones in the same run. One request for a position per session in 60 minutes with one uplink, at most one in 60 s, also offline, on a network that the limits do not permit, and with a server that fails or hangs. The position of an offline pickup goes out later with its time. `courier-gateway` has the test with two servers of one device. `idle` waits for the answer, at most 15 s. A position older than 30 s is dropped. No position in any `Save`. `carried_servers` has only servers that answered an uplink, for 7 days. At most 8 valid names in `exact_servers` |
 | State of version 3 | The bytes of the earlier code: all limits stay, `Exact` becomes `Coarse`, the lists are empty. Version 5 and a damaged version 4 count as no state |
 | Sessions per hour | No `Connect` above the limit, also after a relaunch. The scan continues |
 | Stop at every point | The process ends before each call of the core and before each action of two exchanges, in the foreground and with a budget. The server gets each uplink once, the device gets its response, the limits stay. The `Save` is in the step of the ACK: after a stop at this point the uplink reaches the server without the device |

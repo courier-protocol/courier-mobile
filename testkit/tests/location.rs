@@ -150,6 +150,82 @@ fn a_pickup_requests_one_position() {
     assert!(times(&w).len() <= all + 1, "{:?} {all}", times(&w));
 }
 
+/// The message cannot go out, and the product stays near for an hour.
+#[test]
+fn a_waiting_message_causes_one_request_per_session() {
+    type Case = (&'static str, fn(&mut World));
+    let cases: [Case; 5] = [
+        ("offline", |w| {
+            w.phone(|p| p.network = NetworkState::Offline)
+        }),
+        ("mobile data not permitted", |w| {
+            w.limits(|l| l.metered = false);
+            w.phone(|p| p.network = NetworkState::Metered);
+        }),
+        ("the server fails", |w| {
+            w.on_request = Some(Box::new(|r| {
+                (r.method == HttpMethod::Post).then_some(HttpResult::Failed)
+            }))
+        }),
+        ("the server hangs", |w| w.server_hangs = true),
+        ("in the background", |w| {
+            w.phone(|p| {
+                p.network = NetworkState::Offline;
+                p.app = AppState::Background;
+            })
+        }),
+    ];
+    // The app gives a position, says that it has none, or gives no answer.
+    for answer in [Some(Some(here())), Some(None), None] {
+        for (name, prepare) in cases {
+            let mut w = World::running();
+            w.limits(|l| {
+                l.location = LocationUse::Coarse;
+                l.background = true;
+            });
+            w.position = answer;
+            prepare(&mut w);
+            w.uplink(0, b"one");
+            w.run(60 * MINUTE);
+            let (asked, sessions) = (w.position_requests(), w.connects());
+            assert!(asked > 0 && asked <= sessions, "{name}: {asked} {sessions}");
+            assert!(sessions < 10, "{name}: {sessions}");
+        }
+    }
+}
+
+#[test]
+fn an_offline_pickup_brings_its_location_later() {
+    let mut w = World::running();
+    w.limits(|l| l.location = LocationUse::Coarse);
+    w.position = Some(Some(here()));
+    w.phone(|p| p.network = NetworkState::Offline);
+    w.uplink(0, b"one");
+    assert!(w.run_until(5 * MINUTE, |w| w.position_requests() > 0));
+    w.run(5 * MINUTE);
+    // The phone has no other position after this.
+    w.position = None;
+    w.phone(|p| p.network = NetworkState::Unmetered);
+    w.run(10_000);
+    let located: Vec<_> = bodies(&w, NAME)
+        .into_iter()
+        .flat_map(|b| b.sightings)
+        .filter(|s| s.location.is_some())
+        .collect();
+    assert_eq!(located.len(), 1);
+    assert_eq!(located[0].location, Some(COARSE));
+    // The time of the pickup, not the time of the request. The product was heard since.
+    let last = |a: &Action| *a == Action::RequestPosition;
+    let asked = w.log.iter().rev().find(|(_, a)| last(a)).unwrap().0;
+    let pickup = (w.now - asked) / 1000;
+    let age = u64::from(located[0].age.unwrap());
+    // The product is heard for at most 30 s more with the same position.
+    assert!(
+        pickup > 60 && (pickup - 45..=pickup).contains(&age),
+        "{pickup} {age}"
+    );
+}
+
 #[test]
 fn not_idle_while_a_position_is_awaited() {
     // The app gives no answer.

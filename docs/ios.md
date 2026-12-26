@@ -86,8 +86,8 @@ heard in the last 30 s. It is 0 while the gateway does not scan. After `fault`, 
 
 The library asks for no location permission and reads no location. If the user
 agrees, the app asks iOS for the permission and sets the limit. The library then
-asks the app for one position after it picked up a message, at most once in
-60 s:
+asks the app for one position when it picks up a message, at most once in
+60 s. It does not ask again while the product stays near:
 
 ```swift
 gateway.setLimits { $0.location = .coarse }

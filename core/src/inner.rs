@@ -601,8 +601,8 @@ impl Inner {
         self.position_until = self.position_until.filter(|t| !now.reached(*t));
         let asked = |t: Instant| !now.reached(t.plus(POSITION_PAUSE));
         if self.limits.enabled
-            && self.gateway.wants_position()
             && !self.position_asked.is_some_and(asked)
+            && self.gateway.take_position_request()
         {
             self.position_asked = Some(now);
             self.position_until = Some(now.plus(POSITION_WAIT));
