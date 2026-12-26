@@ -8,6 +8,7 @@ import io.github.courier.mobile.core.BluetoothState
 import io.github.courier.mobile.core.DiscoveryFormat
 import io.github.courier.mobile.core.Event
 import io.github.courier.mobile.core.GatewayCoreInterface
+import io.github.courier.mobile.core.HttpResult
 import io.github.courier.mobile.core.Limits
 import io.github.courier.mobile.core.LocationUse
 import io.github.courier.mobile.core.Options
@@ -227,7 +228,10 @@ public class CourierGateway @CourierPlatformApi constructor(
     }
 
     private fun execute(step: Step) {
+        // After a failed save the file has neither the message of an ACK, nor the connection and the
+        // request that the limits count.
         var saved = true
+        val notSent = mutableListOf<ULong>()
         for (action in step.actions) {
             when (action) {
                 is Action.Save -> try {
@@ -236,17 +240,25 @@ public class CourierGateway @CourierPlatformApi constructor(
                     saved = false
                 }
                 is Action.Scan -> radio.scan(action.plan)
-                is Action.Connect ->
+                is Action.Connect -> if (saved)
                     radio.connect(action.peer, action.serviceUuid, action.characteristicUuid)
-                // An ACK says that the phone keeps the message.
                 is Action.Write -> if (saved) radio.write(action.peer, action.frame)
                 is Action.Disconnect -> radio.disconnect(action.peer)
-                is Action.Http -> transport.exchange(action.request) { result, received ->
-                    queue.post { send(Event.Http(action.id, result, received)) }
+                is Action.Http -> if (saved) {
+                    transport.exchange(action.request) { result, received ->
+                        queue.post { send(Event.Http(action.id, result, received)) }
+                    }
+                } else {
+                    notSent += action.id
                 }
             }
         }
-        if (!saved) calls.addFirst { core.handle(clock.now(), Event.SaveFailed) }
+        if (!saved) {
+            for (id in notSent.asReversed()) {
+                calls.addFirst { core.handle(clock.now(), Event.Http(id, HttpResult.Offline, 0u)) }
+            }
+            calls.addFirst { core.handle(clock.now(), Event.SaveFailed) }
+        }
         cancelTimer?.invoke()
         cancelTimer = step.wakeAtMonoMs?.let { at ->
             queue.schedule((at.toLong() - now()).coerceAtLeast(0)) { send(Event.Tick) }

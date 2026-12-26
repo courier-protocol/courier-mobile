@@ -225,10 +225,12 @@ class GatewayTest {
         assertEquals(RunState.FAULT, p.gateway.status.value.state)
     }
 
-    /** A device must not get an ACK if the phone could not store its message. */
+    /** A device must not get an ACK if the phone could not store its message. The app is open. */
     @Test
     fun noAckAfterAFailedSave() {
         var fails = false
+        var writes = -1
+        lateinit var radio: SimRadio
         val after = mutableListOf<Event>()
         val file = FileStore(directory)
         val store = object : Store by file {
@@ -237,31 +239,72 @@ class GatewayTest {
                 file.write(state)
             }
         }
-        // A save that fails before the first frame. The real core does this in the background.
+        // The first step that saves and writes to a device has the first ACK. Its save fails.
         val core = { options: Options, saved: ByteArray?, now: Timestamp ->
             val real = GatewayCore(options, saved, now)
             object : GatewayCoreInterface by real {
                 override fun handle(now: Timestamp, event: Event): Step {
                     if (fails) after += event
                     val step = real.handle(now, event)
-                    if (after.isNotEmpty() || step.actions.none { it is Action.Write }) return step
-                    fails = true
-                    return step.copy(actions = listOf(Action.Save(byteArrayOf(1))) + step.actions)
+                    val isAck = step.actions.firstOrNull() is Action.Save && step.actions.any { it is Action.Write }
+                    if (writes < 0 && isAck) {
+                        fails = true
+                        writes = radio.writes
+                    }
+                    return step
                 }
             }
         }
         val p = process(store = store, makeCore = core)
+        radio = p.radio
         assertTrue(device.uplink(monoMs(), message))
         p.gateway.setLimits { it.copy(enabled = true) }
         await("pause") { p.gateway.status.value.pause == PauseReason.STORAGE }
         p.queue.sync {
             assertEquals(Event.SaveFailed, after.first())
-            assertEquals(0, p.radio.writes)
+            assertEquals(writes, p.radio.writes)
             assertNull(p.radio.plan)
             fails = false
         }
         // The gateway tries again after 10 s.
         await("another attempt") { p.gateway.status.value.state == RunState.RUNNING }
+    }
+
+    /**
+     * The storage is full, and the app starts again and again on a mobile network. A request would
+     * not be in the count of the day, and a connection not in the count of the hour.
+     */
+    @Test
+    fun noRequestAndNoConnectionWithoutTheCount() {
+        val first = process()
+        storeAMessage(first)
+        first.gateway.setLimits { it.copy(metered = true) }
+        first.gateway.close()
+        val file = FileStore(directory)
+        val full = object : Store by file {
+            override fun write(state: ByteArray): Unit = throw IOException("no space")
+        }
+        var requests = 0
+        val transport = object : Transport {
+            override fun exchange(request: HttpRequest, done: (HttpResult, ULong) -> Unit) {
+                requests++
+            }
+            override fun networkChanged() {}
+            override fun close() {}
+        }
+        for (network in listOf(NetworkState.METERED, NetworkState.OFFLINE)) {
+            val p = process(state = phone(network = network), transport = transport, store = full)
+            p.gateway.resume()
+            // The hold-down ends. The device offers its message again.
+            skippedMs += 61_000uL
+            await("pause") { p.gateway.status.value.pause == PauseReason.STORAGE }
+            p.queue.sync {
+                assertEquals(0, p.radio.connects)
+                assertEquals(0, requests)
+                assertEquals(1u, p.gateway.status.value.storedUplinks)
+            }
+            p.gateway.close()
+        }
     }
 
     @Test
