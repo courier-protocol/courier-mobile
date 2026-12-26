@@ -30,7 +30,7 @@ val jna = "net.java.dev.jna:jna:5.19.1"
 
 dependencies {
     // HTTP client with a hook for the resolution of names (docs/design.md, Section 6.2).
-    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.squareup.okhttp3:okhttp:5.4.0")
     // `StateFlow` and `suspend` in the public interface.
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     // The generated bindings call the core through JNA. An Android app needs the `aar` form of
