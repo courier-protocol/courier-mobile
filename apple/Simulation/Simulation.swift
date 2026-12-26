@@ -87,6 +87,13 @@ final class SimCentral: Central, @unchecked Sendable {
     private var queue: DispatchQueue?
     private var timer: (any DispatchSourceTimer)?
     private var isScanning = false
+    /// The system reports a peripheral once for each scan without duplicates.
+    private var reportsOnce = false
+    private var reported: Set<String> = []
+    /// The system reports only peripherals with one of these UUIDs. Empty: all peripherals.
+    private var filter: [String] = []
+    /// This number of connection attempts fails.
+    private var failures: Int
     private var connected: SimPeripheral?
     private let lock = NSLock()
     private var _starts = 0
@@ -100,8 +107,9 @@ final class SimCentral: Central, @unchecked Sendable {
     var starts: Int { lock.withLock { _starts } }
     var stops: Int { lock.withLock { _stops } }
 
-    init(_ device: SimDevice, isSilent: Bool = false) {
+    init(_ device: SimDevice, isSilent: Bool = false, failures: Int = 0) {
         self.device = device
+        self.failures = failures
         self.isSilent = isSilent
     }
 
@@ -132,7 +140,10 @@ final class SimCentral: Central, @unchecked Sendable {
         let out = device.tick(nowMs: now)
         if let connected {
             deliver(out, to: connected)
-        } else if isScanning, let a = device.advertisement() {
+        } else if isScanning, let a = device.advertisement(),
+            filter.isEmpty || a.serviceUuids.contains(where: filter.contains),
+            reported.insert(a.peer).inserted || !reportsOnce
+        {
             radio?.discovered(
                 SimPeripheral(a.peer, self), advertisement: dictionary(a), rssi: -60)
         }
@@ -141,12 +152,20 @@ final class SimCentral: Central, @unchecked Sendable {
     func scan(serviceUuids: [String], duplicates: Bool) {
         _ = now
         isScanning = true
+        reportsOnce = !duplicates
+        reported = []
+        filter = serviceUuids
     }
     func stopScan() {
         _ = now
         isScanning = false
     }
     func connect(_ peripheral: any Peripheral) {
+        if failures > 0 {
+            failures -= 1
+            radio?.ended(peripheral.peer)
+            return
+        }
         connected = peripheral as? SimPeripheral
         if !isSilent { radio?.connected(peripheral.peer) }
     }

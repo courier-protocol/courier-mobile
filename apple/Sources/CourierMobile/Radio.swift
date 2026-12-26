@@ -54,6 +54,9 @@ final class Radio {
     /// The peripheral of the discovery that the core handles now. The core connects at once or
     /// not at all, so the radio keeps no other peripheral.
     private var candidate: (any Peripheral)?
+    /// The system reported a peripheral, and the core did not connect to it. This scan does not
+    /// report it again.
+    private(set) var hasMissed = false
 
     init(
         central: any Central, report: @escaping (Event) -> Void,
@@ -68,6 +71,7 @@ final class Radio {
 
     func scan(_ plan: ScanPlan?) {
         self.plan = plan
+        hasMissed = false
         // Without Bluetooth the manager permits no call.
         guard state == .ready else { return }
         if let plan {
@@ -83,12 +87,15 @@ final class Radio {
             peripheral.isDisconnected
         else { return report(.connectFailed(peer: peer)) }
         links[peer] = Link(peripheral, service, characteristic)
+        // The end of this connection starts a new scan.
+        hasMissed = false
         central.connect(peripheral)
     }
 
     /// Without duplicates the system reports a peripheral once for each scan. A new scan reports it
     /// again if it still has a message.
-    private func scanAgain() {
+    func scanAgain() {
+        hasMissed = false
         if state == .ready, let plan, !plan.duplicates {
             central.scan(serviceUuids: plan.serviceUuids, duplicates: false)
         }
@@ -123,6 +130,8 @@ final class Radio {
                 peer: peripheral.peer, advertisement: advertisement, rssi: rssi, plan: plan)
         else { return }
         candidate = peripheral
+        // `connect` clears it. The gateway reads it at the end of `report`.
+        if !plan.duplicates { hasMissed = true }
         report(event)
         candidate = nil
     }

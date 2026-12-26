@@ -194,6 +194,24 @@ struct GatewayTests {
         try await wait("no response", seconds: 10) { setup.hasResponse(to: "later") }
     }
 
+    /// The first connection fails, and the core permits the next one only after a pause. The system
+    /// reports the device once for each scan, so the gateway must scan again after the pause.
+    @Test func searchAfterADiscoveryWithoutAConnection() async throws {
+        let central = SimCentral(setup.device, failures: 1)
+        let gateway = setup.gateway(central: central)
+        gateway.setLimits {
+            $0.enabled = true
+            $0.background = true
+        }
+        try await wait("not running") { gateway.status.scanning }
+        setup.phone.change(runTime: 25_000, Readings(network: .unmetered, app: .background))
+        try await wait("no end") { setup.phone.ended >= 1 }
+        setup.send("again")
+        try await wait("no response", seconds: 25) { setup.hasResponse(to: "again") }
+        // The gateway gives the run time back when nothing waits any more.
+        try await wait("no end after it", seconds: 25) { setup.phone.begun == setup.phone.ended }
+    }
+
     /// The core stops after an error in `status`. The gateway fetches the actions for it at once.
     @Test func errorInTheStatus() async throws {
         let core = FaultyCore()

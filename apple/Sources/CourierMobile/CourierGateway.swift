@@ -74,6 +74,10 @@ public final class CourierGateway: @unchecked Sendable {
     private var runTimeEnd: UInt64?
     /// The phone has a background task for this gateway.
     private var hasRunTime = false
+    /// The next scan for a peripheral that the core did not connect to.
+    private var nextScan: DispatchWorkItem?
+    /// Scans of this kind since the last session.
+    private var scansInARow = 0
 
     private var watchers: [UUID: AsyncStream<Status>.Continuation] = [:]
     private var positionWatchers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -285,6 +289,7 @@ public final class CourierGateway: @unchecked Sendable {
     // MARK: Events in, actions out
 
     private func received(_ event: Event) {
+        if case .connected = event { scansInARow = 0 }
         askForRunTime()
         events.append(event)
         work()
@@ -318,11 +323,40 @@ public final class CourierGateway: @unchecked Sendable {
             execute(core.handle(now: .now, event: events.removeFirst()))
         }
         isWorking = false
+        planNextScan()
         // Before the first report of the sensors the core does not know the network.
         if isIdle, readings != nil {
             for id in Array(deliveries.keys) { endDelivery(id) }
-            endRunTime()
+            // A suspended process would not start the scan.
+            if nextScan == nil { endRunTime() }
         }
+    }
+
+    /// The core can decline a connection for some time, for example after a failure. The system
+    /// reports the peripheral once for each scan, so the gateway needs a new scan after that time.
+    /// The time grows, and the scan starts before the run time ends: it can wake the process.
+    private func planNextScan() {
+        guard let radio, radio.hasMissed else {
+            nextScan?.cancel()
+            nextScan = nil
+            return
+        }
+        guard nextScan == nil else { return }
+        var ms = min(6000 << min(scansInARow, 2), 20_000)
+        if let runTimeEnd {
+            let now = Timestamp.now.monoMs
+            let left = Int(clamping: runTimeEnd > now ? runTimeEnd - now : 0)
+            ms = min(ms, max(left - 1000, 500))
+        }
+        scansInARow += 1
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.nextScan = nil
+            self.radio?.scanAgain()
+            self.work()
+        }
+        nextScan = item
+        queue.asyncAfter(deadline: .now() + .milliseconds(ms), execute: item)
     }
 
     /// Executes a step that no event caused.
