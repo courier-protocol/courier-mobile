@@ -256,7 +256,10 @@ impl Inner {
         // The wall clock moved back: the age is not known. The messages count as too old, and the
         // limits as fresh.
         let off_for = elapsed.unwrap_or(Duration::from_hours(24));
-        saved::shift(&mut s.guard, self.now, elapsed.unwrap_or(Duration::ZERO));
+        // The wall clock has whole seconds, so up to 1 s of `elapsed` did not pass. Many starts of the
+        // app within a second would otherwise end the limits early.
+        let passed = elapsed.map_or(0, |e| e.0.saturating_sub(1000));
+        saved::shift(&mut s.guard, self.now, Duration(passed));
         self.limits = permitted(s.limits);
         self.guard = s.guard;
         self.totals = s.totals;
@@ -526,9 +529,14 @@ impl Inner {
         }
         let quiet = self.is_quiet();
         if self.must_save(quiet) {
-            // Before the other actions: an ACK to a device then means that the file has the
-            // message.
-            out.insert(0, self.save());
+            // The adapter does not execute what needs the file after a save that failed: an ACK
+            // means that the file has the message, and the limits of the guard and the count of
+            // the metered bytes must survive the end of the process.
+            // If the file is known as not writable, the step has no such action. The other
+            // requests must not fail with each new attempt.
+            let at = if self.save_failed { out.len() } else { 0 };
+            let save = self.save();
+            out.insert(at, save);
         }
         let shown = self.present();
         let changed = self.shown.as_ref() != Some(&shown);
@@ -694,8 +702,11 @@ impl Inner {
             && match self.phone.network {
                 NetworkState::Offline => false,
                 NetworkState::Unmetered => true,
+                // Without the file the count of the day starts again with each process.
                 NetworkState::Metered => {
-                    self.limits.metered && self.metered_rest() >= METERED_REST_MIN
+                    self.limits.metered
+                        && !self.save_failed
+                        && self.metered_rest() >= METERED_REST_MIN
                 }
             }
     }
@@ -796,7 +807,7 @@ impl Inner {
         p.link = Link::None;
         let (peer, eid) = (peer.clone(), p.eid);
         self.guard.session_ended(eid, self.now);
-        self.mark_dirty();
+        self.save_guard();
         Some(peer)
     }
 
@@ -875,7 +886,7 @@ impl Inner {
                         characteristic_uuid,
                     });
                     self.guard.session_started(self.now);
-                    self.mark_dirty();
+                    self.save_guard();
                 }
             }
             GwAction::Write { conn, frame } => {
@@ -924,9 +935,13 @@ impl Inner {
         };
         let (name, uplinks, items) = match &net {
             NetRequest::Consent { name } => {
+                // The limits for the checks must survive the end of the process.
+                if self.save_failed {
+                    return refuse(NetError::Offline);
+                }
                 let checks = self.exchanges.values().filter(|x| x.kind == Kind::Consent);
                 match self.guard.check(name, checks.count(), self.now) {
-                    Check::Run => self.mark_dirty(),
+                    Check::Run => self.save_guard(),
                     Check::Failed => return refuse(NetError::Failed),
                     Check::Later => return refuse(NetError::Offline),
                 }
@@ -1028,7 +1043,10 @@ impl Inner {
                 let offline = *other == Err(NetError::Offline) || !self.online;
                 match x.kind {
                     Kind::Consent if other.is_err() && offline => {}
-                    Kind::Consent => self.guard.check_failed(&x.name, self.now),
+                    Kind::Consent => {
+                        self.guard.check_failed(&x.name, self.now);
+                        self.save_guard();
+                    }
                     Kind::Sync => self.sync_failed(&x, other.as_ref().err()),
                 }
             }
@@ -1084,6 +1102,13 @@ impl Inner {
         self.changed = true;
     }
 
+    /// The guard changed. The system can start the app again every few seconds, so the save does not
+    /// wait. A file that is not writable gets one attempt every `SAVE_DELAY` only.
+    fn save_guard(&mut self) {
+        self.mark_dirty();
+        self.save_now |= !self.save_failed;
+    }
+
     /// No session, no request, and nothing that starts within the next seconds.
     fn is_quiet(&self) -> bool {
         let soon = self.now.plus(LAST_REQUEST);
@@ -1105,7 +1130,8 @@ impl Inner {
         let has_budget = self.suspend_at.is_some();
         forced
             || self.now.reached(at)
-            || (has_budget && !self.save_failed && (self.acked || quiet || self.is_late(LAST_SAVE)))
+            || (!self.save_failed
+                && (self.acked || has_budget && (quiet || self.is_late(LAST_SAVE))))
     }
 
     fn save(&mut self) -> Action {

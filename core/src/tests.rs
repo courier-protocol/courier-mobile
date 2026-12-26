@@ -200,13 +200,17 @@ fn another_discovery_format_needs_no_change_of_the_interface() {
         connectable: None,
     };
     assert_eq!(c.handle(t(1), event(vec![1; 5])).actions, []);
+    let step = c.handle(t(2), event(vec![1; 12]));
+    let [Action::Save { .. }, connect] = &step.actions[..] else {
+        panic!("{step:?}")
+    };
     assert_eq!(
-        c.handle(t(2), event(vec![1; 12])).actions,
-        [Action::Connect {
+        *connect,
+        Action::Connect {
             peer: "p".into(),
             service_uuid: "service".into(),
             characteristic_uuid: "characteristic".into(),
-        }]
+        }
     );
 }
 

@@ -135,30 +135,33 @@ fn stop_at_every_point() {
     }
 }
 
-/// With a budget of the system the core saves before the ACK goes out. The uplink then reaches
-/// the server without the device.
+/// The core saves before the ACK goes out. The uplink then reaches the server without the device.
 #[test]
 fn stop_after_the_ack_loses_no_message() {
-    let mut w = World::running();
-    background(&mut w);
-    w.phone(|p| p.network = NetworkState::Offline);
-    w.uplink(0, b"kept");
-    assert!(w.run_until(MINUTE, |w| w.status().stored_uplinks == 1));
-    // The save is the first action of the step with the ACK.
-    let step = &w.step.as_ref().unwrap().actions;
-    let save = |a: &Action| matches!(a, Action::Save { .. });
-    let saves = w.log.iter().rposition(|(_, a)| save(a)).unwrap();
-    assert!(
-        matches!(w.log[saves + 1].1, Action::Write { .. }),
-        "{step:?}"
-    );
-    w.in_range = false;
-    w.kill();
-    w.phone.network = NetworkState::Unmetered;
-    w.start();
-    w.run(5_000);
-    let requests = w.server().sync_requests();
-    assert_eq!((requests.len(), requests[0].uplinks.len()), (1, 1));
+    for in_background in [false, true] {
+        let mut w = World::running();
+        if in_background {
+            background(&mut w);
+        }
+        w.phone(|p| p.network = NetworkState::Offline);
+        w.uplink(0, b"kept");
+        assert!(w.run_until(MINUTE, |w| w.status().stored_uplinks == 1));
+        // The save is the first action of the step with the ACK.
+        let step = &w.step.as_ref().unwrap().actions;
+        let save = |a: &Action| matches!(a, Action::Save { .. });
+        let saves = w.log.iter().rposition(|(_, a)| save(a)).unwrap();
+        assert!(
+            matches!(w.log[saves + 1].1, Action::Write { .. }),
+            "{step:?}"
+        );
+        w.in_range = false;
+        w.kill();
+        w.phone.network = NetworkState::Unmetered;
+        w.start();
+        w.run(5_000);
+        let requests = w.server().sync_requests();
+        assert_eq!((requests.len(), requests[0].uplinks.len()), (1, 1));
+    }
 }
 
 #[test]
@@ -170,9 +173,8 @@ fn hold_down_survives_a_relaunch() {
     w.uplink(0, b"b");
     assert!(w.run_until(MINUTE, |w| w.answered(0, b"b")));
     w.run_until(MINUTE, |w| w.status().open_sessions == 0);
-    // The save comes up to 10 s after the session.
-    w.run(11_000);
-    let ended = w.now - 11_000;
+    // The save comes with the end of the session.
+    let ended = w.now;
     let connects = w.connects();
     w.restart();
     w.uplink(0, b"c");

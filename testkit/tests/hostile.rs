@@ -18,6 +18,8 @@ struct Phone {
     core: Arc<GatewayCore>,
     now: u64,
     file: Option<Vec<u8>>,
+    /// The storage is full.
+    save_fails: bool,
     network: NetworkState,
     /// Requests without an answer.
     http: Vec<(u64, HttpRequest)>,
@@ -83,6 +85,7 @@ impl Phone {
             core: GatewayCore::new(options(), None, Self::time(now)),
             now,
             file: None,
+            save_fails: false,
             network: NetworkState::Unmetered,
             http: Vec::new(),
             requests: 0,
@@ -131,8 +134,14 @@ impl Phone {
     }
 
     fn run(&mut self, s: Step) {
+        let mut failed = false;
+        let mut not_sent = Vec::new();
         for a in s.actions {
             match a {
+                Action::Save { .. } if self.save_fails => failed = true,
+                // The rule of the adapters after a save that failed (docs/design.md, 3.10).
+                Action::Connect { .. } | Action::Write { .. } if failed => {}
+                Action::Http { id, .. } if failed => not_sent.push(id),
                 Action::Connect { .. } => self.connects += 1,
                 Action::Write { frame, .. } => self.frames.push(frame),
                 Action::Http { id, request } => {
@@ -143,6 +152,18 @@ impl Phone {
                 Action::Save { state } => self.file = Some(state),
                 Action::Scan { .. } | Action::Disconnect { .. } => {}
             }
+        }
+        if failed {
+            self.event(Event::SaveFailed);
+        }
+        for id in not_sent {
+            let result = HttpResult::Offline;
+            let received_bytes = 0;
+            self.event(Event::Http {
+                id,
+                result,
+                received_bytes,
+            });
         }
     }
 
@@ -246,7 +267,15 @@ fn message(i: usize, len: usize) -> Vec<u8> {
 /// and at most 10 with a failure (spec 6.1), also if the system starts the app again each time.
 #[test]
 fn many_names_cannot_make_the_phone_a_scanner() {
-    for (relaunch, fails) in [(false, false), (true, false), (false, true), (true, true)] {
+    let relaunches = [
+        None,
+        Some(0),
+        Some(100),
+        Some(5_000),
+        Some(9_000),
+        Some(11_000),
+    ];
+    for (relaunch, fails) in relaunches.into_iter().flat_map(|r| [(r, false), (r, true)]) {
         let mut p = Phone::new(|_| {});
         let mut i = 0;
         let start = p.now;
@@ -263,14 +292,143 @@ fn many_names_cannot_make_the_phone_a_scanner() {
                 p.end();
             }
             match relaunch {
-                true => p.relaunch(11_000),
-                false => p.advance(11_000),
+                Some(ms) => p.relaunch(ms),
+                None => p.advance(11_000),
             }
+            p.now += 1_000;
         }
         let most = if fails { 10 } else { 30 };
-        assert_eq!(p.checks, most, "relaunch {relaunch}, fails {fails}");
+        assert_eq!(p.checks, most, "relaunch {relaunch:?}, fails {fails}");
         p.advance(2 * 60_000);
         assert!(p.checks <= 2 * most);
+    }
+}
+
+/// The process ends right after each connection, before any timer.
+#[test]
+fn sessions_per_hour_and_the_hold_down_survive_a_relaunch_at_once() {
+    let mut p = Phone::new(|l| l.sessions_per_hour = 20);
+    assert!(p.session(&[entry(0)]));
+    p.end();
+    p.relaunch(0);
+    assert!(!p.session(&[entry(0)]), "connection within the hold-down");
+    for i in 1..200 {
+        p.session(&[entry(i)]);
+        p.relaunch(5_000);
+    }
+    assert_eq!(p.connects, 20);
+}
+
+/// The storage is full and the system starts the app again and again. Each process reads the old
+/// file with the old count. No request goes out on a metered network, because its bytes would not
+/// be in the count.
+#[test]
+fn no_metered_bytes_without_a_file_for_the_count() {
+    let mut p = Phone::new(|l| {
+        l.metered = true;
+        l.metered_kib_per_day = 200;
+    });
+    p.network(NetworkState::Offline);
+    assert!(p.session(&[entry(0)]));
+    p.message(0, 1, &message(0, 100));
+    p.end();
+    p.save_fails = true;
+    p.network = NetworkState::Metered;
+    for _ in 0..10 {
+        p.relaunch(11_000);
+        for _ in 0..100 {
+            p.advance(1_000);
+        }
+        let s = p.status();
+        assert_eq!(s.pause, Some(PauseReason::Storage));
+        assert!(!s.forwarding && s.stored_uplinks == 1);
+    }
+    assert_eq!(p.requests, 0);
+    // The same process continues when the file is writable.
+    p.save_fails = false;
+    for _ in 0..100 {
+        p.advance(1_000);
+    }
+    assert_eq!(p.requests, 1);
+    assert!(p.status().metered_bytes_today > 0);
+}
+
+/// The next attempt to write the file fails, too. A sync in the same step still goes out.
+#[test]
+fn a_new_attempt_to_save_does_not_stop_a_sync() {
+    let mut p = Phone::new(|_| {});
+    assert!(p.session(&[entry(0)]));
+    p.advance(100);
+    p.answer(|r| consent(&r.host));
+    p.network(NetworkState::Offline);
+    p.message(0, 1, &message(0, 100));
+    p.end();
+    p.save_fails = true;
+    p.run(p.core.set_limits(Phone::time(p.now), p.core.limits()));
+    assert_eq!(p.status().pause, Some(PauseReason::Storage));
+    p.now += 10_000;
+    let checks = p.checks;
+    p.network(NetworkState::Unmetered);
+    assert_eq!((p.http.len(), p.checks), (1, checks));
+}
+
+/// The app is open and the system gave no time limit. The device keeps a message that the file
+/// does not have.
+#[test]
+fn no_ack_in_the_foreground_without_the_file() {
+    let mut p = Phone::new(|_| {});
+    p.network(NetworkState::Offline);
+    p.advance(11_000);
+    assert!(p.session(&[entry(0)]));
+    p.acks();
+    p.save_fails = true;
+    p.message(0, 1, &message(0, 100));
+    assert_eq!(p.acks(), (0, 0));
+    assert_eq!(p.status().pause, Some(PauseReason::Storage));
+    // With a writable file the ACK is true at once.
+    p.save_fails = false;
+    p.relaunch(61_000);
+    assert!(p.session(&[entry(0)]));
+    p.acks();
+    p.message(0, 1, &message(0, 100));
+    assert_eq!(p.acks(), (1, 0));
+    p.relaunch(0);
+    assert_eq!(p.status().stored_uplinks, 1);
+}
+
+/// A failed exchange counts with the reserved size, so the count of the day does not show what the
+/// phone received. The totals do.
+#[test]
+fn totals_separate_metered_and_other_networks() {
+    for (network, metered) in [
+        (NetworkState::Metered, true),
+        (NetworkState::Unmetered, false),
+    ] {
+        let mut p = Phone::new(|l| l.metered = true);
+        p.network(network);
+        assert!(p.session(&[entry(0)]));
+        p.message(0, 1, &message(0, 100));
+        p.advance(100);
+        p.answer(|r| consent(&r.host));
+        p.advance(100);
+        assert_eq!(p.http.len(), 1);
+        let before = p.status();
+        let (id, _) = p.http.remove(0);
+        // The network changes during the exchange. It counts for the one on which it started.
+        p.network(NetworkState::Offline);
+        p.event(Event::Http {
+            id,
+            result: HttpResult::Failed,
+            received_bytes: 50_000,
+        });
+        let after = p.status();
+        assert_eq!(after.metered_bytes_today, before.metered_bytes_today);
+        let (a, b) = (after.totals, before.totals);
+        assert_eq!(a.bytes_received - b.bytes_received, 50_000);
+        let all = a.bytes_sent + a.bytes_received;
+        assert_eq!(a.bytes_metered, if metered { all } else { 0 });
+        p.relaunch(11_000);
+        assert_eq!(p.status().totals.bytes_metered, a.bytes_metered);
     }
 }
 

@@ -233,6 +233,7 @@ impl World {
         self.step = Some(step.clone());
         let mut written = Vec::new();
         let mut failed = false;
+        let mut not_sent = Vec::new();
         for a in step.actions {
             if !self.point() {
                 return;
@@ -240,13 +241,18 @@ impl World {
             self.log.push((self.now, a.clone()));
             match a {
                 Action::Scan { plan } => self.plan = plan,
+                // The rule of the adapters after a save that failed (docs/design.md, 3.10).
+                Action::Write { .. } | Action::Connect { .. } if failed => {
+                    self.log.pop();
+                }
+                Action::Http { id, .. } if failed => {
+                    self.log.pop();
+                    not_sent.push(id);
+                }
                 Action::Connect { peer, .. } => {
                     if !self.connect_hangs {
                         self.push(CONNECT_MS, Ev::Ready(self.process, peer));
                     }
-                }
-                Action::Write { .. } if failed => {
-                    self.log.pop();
                 }
                 Action::Save { .. } if self.save_fails => failed = true,
                 Action::Write { peer, frame } => {
@@ -273,6 +279,15 @@ impl World {
         }
         if failed && self.core.is_some() {
             self.event(Event::SaveFailed);
+        }
+        for id in not_sent {
+            if self.core.is_some() {
+                self.event(Event::Http {
+                    id,
+                    result: HttpResult::Offline,
+                    received_bytes: 0,
+                });
+            }
         }
         written.dedup();
         for peer in written {

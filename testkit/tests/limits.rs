@@ -1,5 +1,6 @@
 //! Limits of the user, state of the phone, and a short run time.
 
+use courier_core::frame::Frame;
 use courier_mobile_core::*;
 use courier_mobile_testkit::*;
 
@@ -401,23 +402,31 @@ fn metered_bytes_survive_a_stop_during_a_request() {
 /// Without the file the gateway must not tell a device that it has the message.
 #[test]
 fn no_ack_while_the_file_is_not_writable() {
-    let writes = |w: &World| w.count(|a| matches!(a, Action::Write { .. }));
-    for in_background in [false, true] {
+    let count = |w: &World, f: fn(&Frame<'_>) -> bool| {
+        w.count(|a| match a {
+            Action::Write { frame, .. } => f(&Frame::parse(frame).unwrap()),
+            _ => false,
+        })
+    };
+    let acks = |w: &World| count(w, |f| matches!(f, Frame::Ack { .. }));
+    let writes = |w: &World| count(w, |_| true);
+    for (in_background, in_session) in [(false, false), (false, true), (true, false), (true, true)]
+    {
         let mut w = match in_background {
             true => budget(3_600_000),
             false => World::running(),
         };
         w.run(20_000);
         w.uplink(0, b"x");
-        w.save_fails = true;
-        if in_background {
+        let before = (w.connects(), acks(&w));
+        if in_session {
             // The step of the first ACK has the save that fails.
-            w.run(MINUTE);
-        } else {
-            // The file fails before the device connects.
-            w.limits(|l| l.sessions_per_hour = 50);
+            assert!(w.run_until(MINUTE, |w| w.status().open_sessions == 1));
         }
-        assert_eq!(w.status().pause, Some(PauseReason::Storage));
+        w.save_fails = true;
+        assert!(w.run_until(MINUTE, |w| w.status().pause == Some(PauseReason::Storage)));
+        let connects = before.0 + usize::from(in_session);
+        assert_eq!((w.connects(), acks(&w)), (connects, before.1));
         assert!(!scanning(&w) && w.status().open_sessions == 0);
         let (before, saves) = (writes(&w), w.count(is_save));
         w.run(10 * MINUTE);
@@ -435,19 +444,32 @@ fn no_ack_while_the_file_is_not_writable() {
     }
 }
 
-/// Stored messages still go out, and the end of the work does not wait for the file.
+/// Stored messages for a known server still go out, and the end of the work does not wait for the
+/// file. A new server waits, because the file cannot keep the limit for the checks.
 #[test]
 fn a_file_that_is_not_writable_does_not_stop_the_requests() {
-    let mut w = budget(3_600_000);
-    w.phone(|p| p.network = NetworkState::Offline);
-    w.uplink(0, b"x");
-    assert!(w.run_until(MINUTE, |w| w.status().stored_uplinks == 1));
-    w.in_range = false;
-    w.save_fails = true;
-    w.phone(|p| p.network = NetworkState::Unmetered);
-    assert!(w.run_until(MINUTE, |w| w.status().stored_uplinks == 0));
-    assert!(w.run_until(1_000, |w| w.step.as_ref().unwrap().idle));
-    assert_eq!(w.status().pause, Some(PauseReason::Storage));
+    for is_known in [true, false] {
+        let mut w = budget(3_600_000);
+        if is_known {
+            w.uplink(0, b"first");
+            assert!(w.run_until(5 * MINUTE, |w| w.answered(0, b"first")));
+        }
+        w.phone(|p| p.network = NetworkState::Offline);
+        w.uplink(0, b"x");
+        assert!(w.run_until(5 * MINUTE, |w| w.status().stored_uplinks == 1));
+        w.in_range = false;
+        w.run(MINUTE);
+        w.save_fails = true;
+        let before = w.requests();
+        w.phone(|p| p.network = NetworkState::Unmetered);
+        w.run(5 * MINUTE);
+        assert_eq!(w.status().stored_uplinks, u32::from(!is_known));
+        assert_eq!(w.requests() - before, usize::from(is_known));
+        assert!(w.step.as_ref().unwrap().idle);
+        assert_eq!(w.status().pause, Some(PauseReason::Storage));
+        w.save_fails = false;
+        assert!(w.run_until(5 * MINUTE, |w| w.status().stored_uplinks == 0));
+    }
 }
 
 #[test]
