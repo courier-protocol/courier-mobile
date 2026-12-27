@@ -87,7 +87,8 @@ heard in the last 30 s. It is 0 while the gateway does not scan. After `fault`, 
 The library asks for no location permission and reads no location. If the user
 agrees, the app asks iOS for the permission and sets the limit. The library then
 asks the app for one position when it picks up a message, at most once in
-60 s. It does not ask again while the product stays near:
+60 s. While the product stays near, it asks again when the interval of its
+server ended. The interval is 15 minutes if the server gives no other one:
 
 ```swift
 gateway.setLimits { $0.location = .coarse }
@@ -103,6 +104,10 @@ Read the stream for the whole life of the app. Answer each element, with `nil`
 if the app has no position. In the background the library keeps its run time for
 up to 15 s until the answer comes. `ageMs` is the time since iOS measured the
 position. The library sends no position that is older than 30 s.
+
+iOS gives an app in the background a position only with the permission "Always".
+The app needs `NSLocationAlwaysAndWhenInUseUsageDescription`, the background mode
+`location` and `allowsBackgroundLocationUpdates`.
 
 `coarse` rounds to 0.01 degrees, about 1 km, for every server. `exact` sends
 the position in units of 0.0001 degrees, but only to the servers in

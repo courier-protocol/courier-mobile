@@ -134,18 +134,23 @@ fn a_pickup_requests_one_position() {
     let asked = times(&w);
     assert!(asked.len() > idle_requests);
     assert!(asked.windows(2).all(|t| t[1] - t[0] >= MINUTE), "{asked:?}");
-    // One sighting with location per identifier of the device, however long it stays.
+    // While the device stays, one sighting with location per identifier and interval of the server,
+    // which is 60 s here.
     w.run(30 * MINUTE);
-    let mut eids: Vec<_> = bodies(&w, NAME)
-        .into_iter()
-        .flat_map(|b| b.sightings)
-        .filter(|s| s.location.is_some())
-        .map(|s| s.eid)
-        .collect();
-    let all = eids.len();
-    eids.sort();
-    eids.dedup();
-    assert_eq!(eids.len(), all);
+    let mut located: Vec<_> = Vec::new();
+    for (t, a) in &w.log {
+        if let Action::Http { request, .. } = a {
+            if request.host == NAME && !request.body.is_empty() {
+                let body = SyncRequest::decode(&request.body).unwrap();
+                let with = body.sightings.into_iter().filter(|s| s.location.is_some());
+                located.extend(with.map(|s| (s.eid, t - 1000 * u64::from(s.age.unwrap()))));
+            }
+        }
+    }
+    let all = located.len();
+    located.sort();
+    let same = |w: &[(_, u64)]| w[0].0 != w[1].0 || w[1].1 - w[0].1 >= MINUTE - 1000;
+    assert!(located.windows(2).all(same), "{located:?}");
     assert!(times(&w).windows(2).all(|t| t[1] - t[0] >= MINUTE));
     assert!(times(&w).len() <= all + 1, "{:?} {all}", times(&w));
 }
@@ -205,6 +210,8 @@ fn an_offline_pickup_brings_its_location_later() {
     w.run(5 * MINUTE);
     // The phone has no other position after this.
     w.position = None;
+    let last = |a: &Action| *a == Action::RequestPosition;
+    let asked = w.log.iter().rev().find(|(_, a)| last(a)).unwrap().0;
     w.phone(|p| p.network = NetworkState::Unmetered);
     w.run(10_000);
     let located: Vec<_> = bodies(&w, NAME)
@@ -215,8 +222,6 @@ fn an_offline_pickup_brings_its_location_later() {
     assert_eq!(located.len(), 1);
     assert_eq!(located[0].location, Some(COARSE));
     // The time of the pickup, not the time of the request. The product was heard since.
-    let last = |a: &Action| *a == Action::RequestPosition;
-    let asked = w.log.iter().rev().find(|(_, a)| last(a)).unwrap().0;
     let pickup = (w.now - asked) / 1000;
     let age = u64::from(located[0].age.unwrap());
     // The product is heard for at most 30 s more with the same position.

@@ -655,10 +655,11 @@ of the day is reached. The adapter holds one timer.
 `RequestPosition`: after each event the core asks
 `Gateway::take_position_request`. The answer is true if a device named a server
 in a session in the last 30 s, the precision of this server is not "none", and
-this server got no location for the EID of the device yet. The answer is true
+this server got no location for the EID of the device in the interval that the
+server gave (key 3 of the sync response, 15 minutes by default). The answer is true
 once per session. The core then asks the app for one position, at most once in
-60 s. If the device stays in range, no further request follows, also while the
-phone is offline. The state machine keeps the position of the pickup together
+60 s. If the device stays in range, the next request follows with the first
+session after the interval. The state machine keeps the position of the pickup together
 with the time of the reception, and the sighting has this time. A stream of positions does not exist. `Step::idle` is false until
 the answer, so that a background task of the system stays open. After 15 s, or
 3 s before the end of the run time, the core stops waiting. A position that
