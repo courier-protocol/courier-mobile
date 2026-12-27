@@ -2,7 +2,6 @@
 # Builds libcourier_mobile_core.so for arm64-v8a and x86_64 into build/android-jni. Needs an
 # Android NDK in ANDROID_NDK_HOME, and once:
 #   rustup target add aarch64-linux-android x86_64-linux-android
-# This script did not run: the computer of its author has no NDK.
 . "$(dirname "$0")/common.sh"
 : "${ANDROID_NDK_HOME:?set it to the directory of an Android NDK}"
 tools=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)

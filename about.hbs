@@ -1,0 +1,21 @@
+THIRD-PARTY SOFTWARE IN COURIER MOBILE
+
+The library contains the software in this list. Each part has its own licence.
+The source of each part is at https://crates.io/crates/<name>/<version>.
+
+{{#each overview}}
+{{{name}}} ({{{id}}}): {{count}}
+{{/each}}
+
+{{#each licenses}}
+==============================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

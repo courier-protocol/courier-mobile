@@ -1,0 +1,6 @@
+# Licence notices of the library: `cargo about generate`. scripts/package-release.sh runs it.
+accepted = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "0BSD", "Unicode-3.0", "CDLA-Permissive-2.0", "BlueOak-1.0.0", "MPL-2.0"]
+targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim", "aarch64-apple-darwin", "aarch64-linux-android", "x86_64-linux-android"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }

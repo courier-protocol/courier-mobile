@@ -1,6 +1,7 @@
 plugins {
     kotlin("jvm")
     `java-library`
+    `maven-publish`
 }
 
 val repository = rootDir.parentFile
@@ -17,10 +18,12 @@ sourceSets {
 }
 tasks.named("compileKotlin") { dependsOn(bindings) }
 tasks.named("compileTestKotlin") { dependsOn(bindings) }
+tasks.matching { it.name == "sourcesJar" }.configureEach { dependsOn(bindings) }
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
+    withSourcesJar()
 }
 kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
@@ -51,4 +54,26 @@ tasks.test {
     systemProperty("uniffi.component.courier_mobile_core.libraryOverride", "courier_mobile_testkit")
     outputs.upToDateWhen { false }
     testLogging { events("failed", "passed", "skipped") }
+}
+
+// A Maven repository in a directory. scripts/package-android.sh puts it into a release.
+publishing {
+    repositories { maven { url = uri(repository.resolve("build/maven")) } }
+    publications {
+        create<MavenPublication>("release") {
+            artifactId = "courier-mobile-adapter"
+            from(components["java"])
+            pom {
+                name = "courier-mobile-adapter"
+                description = "Courier gateway for phone apps: Kotlin part without Android classes"
+                url = "https://github.com/courier-protocol/courier-mobile"
+                licenses {
+                    license {
+                        name = "Apache-2.0"
+                        url = "https://www.apache.org/licenses/LICENSE-2.0"
+                    }
+                }
+            }
+        }
+    }
 }

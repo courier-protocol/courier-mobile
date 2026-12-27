@@ -4,29 +4,22 @@ The Kotlin adapter of courier-mobile (`docs/design.md`, work package C). The
 protocol and the rules of the gateway are in the Rust core. This directory
 moves values between the core and the platform.
 
-**This library never ran on Android.** No part of it was built with an
-Android SDK, and no part ran on a phone or an emulator.
+**This library never ran on Android.** GitHub builds it with an Android SDK and
+an NDK for each change, but no part ran on a phone or an emulator.
 
 ## Modules
 
 | Module | Content | State |
 |--------|---------|-------|
 | `adapter` | Plain Kotlin: `CourierGateway`, the order of the calls, the GATT steps of a connection, the limits for scan starts, the OkHttp transport, the state file | Compiled and tested on a Java virtual machine of a computer |
-| `courier-mobile` | Android: the factory, `HandlerThread`, scanner, `BluetoothGatt`, sensors, manifest, R8 rules | The Kotlin sources pass a type check against a framework jar (below). Never built as a library, never run |
+| `courier-mobile` | Android: the factory, `HandlerThread`, scanner, `BluetoothGatt`, sensors, manifest, R8 rules | Builds as a library and passes lint. Never run |
 | `stubcheck` | Type check of `courier-mobile` and of a sample app | Only with `-Pstubcheck` |
 
 `docs/design.md` names one module. There are two, so that the logic builds and
 tests without an SDK.
 
-Never compiled or never run:
-
-- `courier-mobile/build.gradle.kts`: the Android Gradle plugin reads it and
-  then stops because no SDK exists. No task of this module ran.
-- `AndroidManifest.xml` and `consumer-rules.pro`: never processed.
-- `scripts/build-android.sh`: never run. No `.so` file for Android exists.
-- The Kotlin classes of `courier-mobile`: compiled against
-  `org.robolectric:android-all`, which is not the SDK. No lint ran. Their code
-  never executed.
+Never run: the Kotlin classes of `courier-mobile`, the R8 rules in
+`consumer-rules.pro` and the `.so` files of the core.
 
 ## Use in an app
 

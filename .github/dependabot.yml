@@ -1,0 +1,14 @@
+version: 2
+# Not here: Cargo.toml has paths to the core beside this repository, and Dependabot cannot read
+# them. The versions of the Rust crates change together with the core.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: gradle
+    directory: /android
+    schedule: { interval: monthly }
+    groups:
+      gradle: { patterns: ["*"] }

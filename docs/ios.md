@@ -6,7 +6,22 @@ State: experimental. The CoreBluetooth code of this package never ran. See
 ## Add the package
 
 The generated Swift file and the library are build output. They are not in
-Git, so an app cannot add the package by the URL of the repository.
+Git, so an app cannot add the package by the URL of the repository. Use a
+release or build the package.
+
+With a release:
+
+1. Load `courier-mobile-<version>-apple.zip` from the
+   [releases](https://github.com/courier-protocol/courier-mobile/releases) and
+   unpack it.
+2. Add the directory as a local package to the app.
+3. Add the product `CourierMobile` to the app target.
+
+The package contains the core for iPhone, for the simulator on Apple silicon and
+for Macs with Apple silicon. `CourierMobileCore-<version>.xcframework.zip` contains
+only this library, for an app with its own adapter.
+
+With a build:
 
 1. Put the `courier` repository beside `courier-mobile`
    ([README.md](../README.md)).

@@ -1755,10 +1755,9 @@ Results on 2026-12-26 (JDK 21, Gradle 9.1.0, no Android SDK):
 4. `CourierGateway.close()` exists in addition to Section 1.4. It is for
    tests and needs the opt-in `CourierPlatformApi`.
 
-Not built and not run: the Android library (`courier-mobile/build.gradle.kts`,
-the manifest, the R8 rules), lint, `scripts/build-android.sh` and with it
-the core for Android targets, and every class that uses Android. Nothing
-ran on a phone or an emulator.
+GitHub builds the Android library with the core for each change, and lint passes.
+Not run: every class that uses Android, the R8 rules and the core on an Android
+target. Nothing ran on a phone or an emulator.
 
 On Android 12 and later an app must declare `BLUETOOTH_SCAN` with
 `neverForLocation`, or declare and request `ACCESS_FINE_LOCATION`. The library

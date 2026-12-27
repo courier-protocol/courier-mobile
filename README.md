@@ -24,7 +24,7 @@ cannot read these messages.
 
 > [!WARNING]
 > This library is alpha software. Do not use it in a product. The Android part
-> was never built with an Android SDK and never operated on a phone.
+> builds and passes lint, but it never operated on a phone.
 
 ## Features
 
@@ -73,7 +73,8 @@ struct GatewaySwitch: View {
 }
 ```
 
-[Use in an iOS app](docs/ios.md) explains the installation and the background
+The [releases](https://github.com/courier-protocol/courier-mobile/releases) contain
+the Swift package with the built core. [Use in an iOS app](docs/ios.md) explains the installation and the background
 mode. An app must inform the user and get consent before it switches the gateway
 on. [Privacy](docs/privacy.md) contains texts for this purpose.
 
@@ -101,15 +102,15 @@ The app also needs runtime permissions and one line in the manifest.
 
 ## Start the example app
 
-You need a Mac with Apple silicon, Xcode with an iOS simulator, and Rust 1.88 or
+You need a Mac with Apple silicon, Xcode with an iOS simulator, and Rust 1.89 or
 newer.
 
-1. Put the two repositories into the same directory.
+1. Get the code. The script puts the protocol core beside this repository.
 
    ```sh
-   git clone https://github.com/courier-protocol/courier
    git clone https://github.com/courier-protocol/courier-mobile
    cd courier-mobile
+   scripts/get-courier.sh
    ```
 
 2. Build the library.
@@ -153,7 +154,7 @@ The gateway also stops for a time while the phone is in its power saving mode.
 |------|-------|
 | iOS | Operates on one iPhone 14 Pro with one Thingy:53 and a public server |
 | iOS in the background | Operates on the same phone. iOS decides how frequently it scans, so a message can be late |
-| Android | Tests on a Java virtual machine pass. No build with an Android SDK, no test on a phone |
+| Android | The library builds, and its tests on a Java virtual machine pass. No test on a phone |
 
 These points have no test and no measurement:
 
@@ -189,6 +190,9 @@ scripts/check.sh          # Rust core
 scripts/test-apple.sh     # Swift package on the Mac and in a simulator
 scripts/check-android.sh  # Kotlin adapter on a Java virtual machine
 ```
+
+`scripts/ci.sh` runs all checks of a system. [RELEASING.md](RELEASING.md) describes a
+release, and [CHANGELOG.md](CHANGELOG.md) lists the changes.
 
 ## Related projects
 

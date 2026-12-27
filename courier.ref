@@ -1,0 +1,3 @@
+# The release of the protocol core that this repository builds with: address, commit, tag.
+# scripts/get-courier.sh loads it, scripts/check-refs.sh checks it.
+https://github.com/courier-protocol/courier a9236f68d5a1ed1c3686a22f7f330eb3df4ebeb0 # none

@@ -1,14 +1,33 @@
 # courier-mobile on Android
 
-State: experimental. **This library never ran on Android** and was never built
-with an Android SDK. The Kotlin code passed tests on a Java virtual machine and
-a type check against a framework jar. [android/README.md](../android/README.md)
+State: experimental. **This library never ran on Android.** It builds with the
+Android SDK, and lint and the tests on a Java virtual machine pass. [android/README.md](../android/README.md)
 says what was compiled. [android/TESTING.md](../android/TESTING.md) has the
 commands for a computer with an SDK.
 
 ## Add the library
 
-No package is published. You build from source. You need an Android SDK, an
+With a release: load `courier-mobile-<version>-android-maven.zip` from the
+[releases](https://github.com/courier-protocol/courier-mobile/releases) and unpack it.
+The directory is a Maven repository. Add it in `settings.gradle.kts`:
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven { url = uri("<path>/courier-mobile-<version>-android-maven") }
+    }
+}
+```
+
+Then add the library to the app:
+
+```kotlin
+dependencies { implementation("io.github.courier-protocol:courier-mobile:<version>") }
+```
+
+With a build: you need an Android SDK, an
 NDK, Rust, a JDK 17 or later and Gradle 9.1 or later. The `courier` repository
 must be beside `courier-mobile`.
 
@@ -16,7 +35,7 @@ must be beside `courier-mobile`.
    `x86_64`.
 2. Build the module `android/courier-mobile` with Gradle.
 
-These steps never ran. Android 10 (API 29) is the lowest version.
+`scripts/package-android.sh <directory>` makes the Maven repository. Android 10 (API 29) is the lowest version.
 
 ## Permissions
 

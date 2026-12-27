@@ -26,9 +26,9 @@ The library is experimental. Open an issue before a large change.
 | `scripts/test-apple.sh` | Xcode with an iOS simulator | Swift tests on macOS and in the simulator, example app |
 | `scripts/check-android.sh` | JDK 17 or later, Gradle 9.1 or later | Tests on a Java virtual machine, type check |
 
-`.github/workflows/ci.yml` runs them. It takes the Courier repository from
-<https://github.com/courier-protocol/courier> at a fixed commit. Change the commit
-in the workflow when the library needs a newer core.
+`scripts/ci.sh` runs them, and `.github/workflows/ci.yml` calls this script. The
+file `courier.ref` has the released version of the core. Change it when the
+library needs a newer core. `scripts/check-refs.sh` shows an outdated version.
 
 ## License
 
