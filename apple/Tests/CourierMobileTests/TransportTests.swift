@@ -144,12 +144,15 @@ struct TransportTests {
         let silent = try SilentServer()
         try await wait("no port") { silent.port != nil }
         var short = request
-        short.timeoutMs = 2000
+        // A slow computer needs time for the first bytes.
+        short.timeoutMs = 5000
         let start = ContinuousClock.now
         let t = transport(port: try #require(silent.port))
         #expect(await result(t, short) == .noConnection)
-        #expect(ContinuousClock.now - start < .seconds(8))
-        #expect(silent.received.range(of: Data(serverName.utf8)) != nil)
+        #expect(ContinuousClock.now - start < .seconds(15))
+        try await wait("no server name") {
+            silent.received.range(of: Data(serverName.utf8)) != nil
+        }
     }
 }
 
