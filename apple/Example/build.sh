@@ -7,8 +7,7 @@ out=$(cd ../.. && pwd)/build/apple/example
 destination=${1:+id=$1}
 xcodebuild build -quiet -scheme CourierExample -configuration Release \
     -destination "${destination:-generic/platform=iOS Simulator}" \
-    -derivedDataPath "$out/derived" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
-    SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+    -derivedDataPath "$out/derived" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
 app=$out/CourierExample.app
 rm -rf "$app"; mkdir -p "$app"
 cp "$out/derived/Build/Products/Release-iphonesimulator/CourierExample" Info.plist "$app/"

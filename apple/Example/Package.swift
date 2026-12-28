@@ -8,5 +8,8 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "CourierExample",
-            dependencies: [.product(name: "CourierMobile", package: "courier-mobile")])
+            dependencies: [.product(name: "CourierMobile", package: "courier-mobile")],
+            // Not a setting for xcodebuild: that one also applies to the library, and Xcode 26
+            // suppresses the warnings of a dependency. test-apple.sh checks the library.
+            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])])
     ])
