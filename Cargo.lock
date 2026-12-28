@@ -600,7 +600,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "courier-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "heapless",
  "hmac",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "courier-device"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "courier-core",
  "courier-security",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "courier-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "courier-core",
  "log",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "courier-mobile-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "courier-core",
  "courier-gateway",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "courier-mobile-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "courier-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "axum-server",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "courier-security"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "coap-message",
  "coap-message-implementations",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "courier-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "courier-core",
  "courier-security",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "courier-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "courier-core",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "uniffi",
 ]
