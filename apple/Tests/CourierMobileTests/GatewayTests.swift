@@ -7,7 +7,9 @@ import Testing
 @testable import CourierMobileSimulation
 
 /// The gateway with its real queue, timer and file, and a simulated device and server.
-struct GatewayTests {
+/// One test at a time: on a slow computer, sessions of parallel tests exceed the time limits of the
+/// protocol, and the device then waits 60 s before the next one.
+@Suite(.serialized) struct GatewayTests {
     private let setup = Setup()
     private var file: Data? { try? Data(contentsOf: setup.file.file) }
 
