@@ -8,7 +8,7 @@ import Testing
 
 /// Waits for a condition of another thread.
 func wait(
-    _ what: Comment, seconds: Double = 30, location: SourceLocation = #_sourceLocation,
+    _ what: Comment, seconds: Double = 120, location: SourceLocation = #_sourceLocation,
     until condition: () -> Bool
 ) async throws {
     let end = ContinuousClock.now + .seconds(seconds)

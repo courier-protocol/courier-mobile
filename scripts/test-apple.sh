@@ -25,6 +25,8 @@ echo "Mac tests passed."
 
 device=$(xcrun simctl create courier-mobile-test "${SIMULATOR:-iPhone 17}")
 trap 'xcrun simctl shutdown "$device" 2>/dev/null || true; xcrun simctl delete "$device"' EXIT
+# The start of a new simulator uses all processors for some minutes. The tests have time limits.
+xcrun simctl bootstatus "$device" -b >/dev/null
 result=$scratch/simulator.xcresult
 rm -rf "$result"
 xcodebuild test -quiet -scheme courier-mobile -destination "id=$device" \

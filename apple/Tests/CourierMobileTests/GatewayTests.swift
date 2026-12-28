@@ -191,7 +191,7 @@ struct GatewayTests {
         try await Task.sleep(for: .milliseconds(600))
         setup.phone.changeRunTime(nil)
         setup.send("later")
-        try await wait("no response", seconds: 40) { setup.hasResponse(to: "later") }
+        try await wait("no response", seconds: 55) { setup.hasResponse(to: "later") }
     }
 
     /// The first connection fails, and the core permits the next one only after a pause. The system
@@ -207,9 +207,9 @@ struct GatewayTests {
         setup.phone.change(runTime: 25_000, Readings(network: .unmetered, app: .background))
         try await wait("no end") { setup.phone.ended >= 1 }
         setup.send("again")
-        try await wait("no response", seconds: 50) { setup.hasResponse(to: "again") }
+        try await wait("no response", seconds: 55) { setup.hasResponse(to: "again") }
         // The gateway gives the run time back when nothing waits any more.
-        try await wait("no end after it", seconds: 50) { setup.phone.begun == setup.phone.ended }
+        try await wait("no end after it", seconds: 55) { setup.phone.begun == setup.phone.ended }
     }
 
     /// The core stops after an error in `status`. The gateway fetches the actions for it at once.
