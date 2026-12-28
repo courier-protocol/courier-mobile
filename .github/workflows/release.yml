@@ -67,7 +67,10 @@ jobs:
           rustup default "$RUST"
       - run: |
           export JAVA_HOME="$JAVA_HOME_21_X64" ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          PATH="$(scripts/get-gradle.sh ~/.gradle):$PATH" scripts/package-android.sh files
+          PATH="$(scripts/get-gradle.sh ~/.gradle):$PATH"
+          export PATH
+          scripts/package-android.sh files
+          scripts/test-android-package.sh files
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: files-android
