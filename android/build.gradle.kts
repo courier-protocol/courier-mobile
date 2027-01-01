@@ -1,7 +1,7 @@
 plugins {
-    kotlin("jvm") version "2.3.20" apply false
+    kotlin("jvm") version "2.5.0" apply false
     // AGP 9 compiles Kotlin itself. It takes the compiler version of the line above.
-    id("com.android.library") version "9.0.1" apply false
+    id("com.android.library") version "9.5.3" apply false
 }
 
 // The version of all parts is in Cargo.toml.
