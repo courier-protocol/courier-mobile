@@ -23,5 +23,5 @@ kotlin {
 dependencies {
     implementation(project(":adapter"))
     compileOnly("net.java.dev.jna:jna:5.19.1")
-    compileOnly("org.robolectric:android-all:16-robolectric-13921718-2")
+    compileOnly("org.robolectric:android-all:17-robolectric-16653203")
 }
